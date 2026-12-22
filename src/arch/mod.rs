@@ -100,6 +100,30 @@ pub fn read_exception_priorities() -> (u8, u8, u8) {
     }
 }
 
+/// Return true if `SCB.CCR.STKALIGN` is set.
+pub fn read_ccr_stkalign() -> bool {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::read_ccr_stkalign()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        false
+    }
+}
+
+/// Return true if `PRIMASK` is currently set (interrupts masked).
+pub fn is_primask_set() -> bool {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::is_primask_set()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        false
+    }
+}
+
 /// Initialize the hardware tick timer with the given reload value.
 pub fn init_systick(reload: u32) {
     #[cfg(target_arch = "arm")]

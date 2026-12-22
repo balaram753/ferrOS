@@ -60,6 +60,23 @@ pub fn read_exception_priorities() -> (u8, u8, u8) {
     }
 }
 
+/// Read `CCR.STKALIGN` (bit 9) and `PRIMASK`.
+pub fn read_ccr_stkalign() -> bool {
+    const SCB_CCR: *const u32 = 0xE000_ED14 as *const u32;
+    // SAFETY: Reading `SCB_CCR` has no side effects.
+    unsafe { (SCB_CCR.read_volatile() & (1 << 9)) != 0 }
+}
+
+/// Read current `PRIMASK` bit 0 (true = interrupts masked).
+pub fn is_primask_set() -> bool {
+    let pm: u32;
+    // SAFETY: Reading `PRIMASK` has no side effects.
+    unsafe {
+        core::arch::asm!("mrs {0}, primask", out(reg) pm, options(nomem, nostack));
+    }
+    (pm & 1) != 0
+}
+
 /// Initialize SysTick with the given reload value (`reload = cycles - 1`).
 pub fn init_systick(reload: u32) {
     // SAFETY: Standard Cortex-M3 SysTick registers (`0xE000_E010..0xE000_E01C`).

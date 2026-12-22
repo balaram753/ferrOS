@@ -5,6 +5,7 @@
 
 use core::arch::naked_asm;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use ferros::arch;
 use ferros::config;
@@ -46,6 +47,13 @@ fn record_yield(ch: u8) {
         }
     });
 }
+
+#[unsafe(no_mangle)]
+static ASM_LOOP_COUNTS: [AtomicU32; 3] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
 
 extern "C" fn yield_task_a(_arg: usize) -> ! {
     // Print exception priorities read back from hardware registers
@@ -94,12 +102,17 @@ extern "C" fn yield_task_a(_arg: usize) -> ! {
     let s3 = task::task_switches(3);
     let s4 = task::task_switches(4);
     let s5 = task::task_switches(5);
+    let l0 = ASM_LOOP_COUNTS[0].load(Ordering::Relaxed);
+    let l1 = ASM_LOOP_COUNTS[1].load(Ordering::Relaxed);
+    let l2 = ASM_LOOP_COUNTS[2].load(Ordering::Relaxed);
     println!(
         "Preemptive switches: total={}, asm0={}, asm1={}, asm2={}",
         total, s3, s4, s5
     );
+    println!("Completed check loops: asm0={}, asm1={}, asm2={}", l0, l1, l2);
     assert!(total >= 10_000);
     assert!(s3 > 0 && s4 > 0 && s5 > 0);
+    assert!(l0 > 0 && l1 > 0 && l2 > 0);
 
     // Test 4: Stack canaries and high-water marks
     println!("Stack canaries & high-water marks:");
@@ -135,21 +148,21 @@ extern "C" fn returning_task(_arg: usize) {
     // Simply returns -> LR must point to `task::task_exit_handler`
 }
 
-extern "C" fn reg_corrupt_fail(got: u32, expected: u32) -> ! {
+extern "C" fn reg_corrupt_fail(got: u32, expected: u32, reg_num: u32) -> ! {
     arch::stop_systick();
+    let task_idx = expected >> 28;
     println!(
-        "FAIL: register corruption detected! got={:#010x}, expected={:#010x}",
-        got, expected
+        "FAIL: asm task {} reg r{} corrupted! got={:#010x}, expected={:#010x}",
+        task_idx, reg_num, got, expected
     );
     arch::exit_qemu(false);
 }
 
-/// Naked asm loop that fills `r0..r12` with `arg + 0 .. arg + 12` and
-/// continuously verifies every register. Preempted at arbitrary instructions.
+/// Naked asm loop that fills `r0..r12` with `arg + 0 .. arg + 12`,
+/// continuously verifies every register, and increments `ASM_LOOP_COUNTS`.
 #[unsafe(naked)]
 extern "C" fn reg_loop_task(_arg: usize) -> ! {
     naked_asm!(
-        // r0 already holds `arg`
         "adds r1, r0, #1",
         "adds r2, r0, #2",
         "adds r3, r0, #3",
@@ -165,47 +178,64 @@ extern "C" fn reg_loop_task(_arg: usize) -> ! {
         "1:",
         "adds r0, #1",
         "cmp r0, r1",
-        "bne 2f",
+        "bne 11f",
         "adds r0, #1",
         "cmp r0, r2",
-        "bne 2f",
+        "bne 12f",
         "adds r0, #1",
         "cmp r0, r3",
-        "bne 2f",
+        "bne 13f",
         "adds r0, #1",
         "cmp r0, r4",
-        "bne 2f",
+        "bne 14f",
         "adds r0, #1",
         "cmp r0, r5",
-        "bne 2f",
+        "bne 15f",
         "adds r0, #1",
         "cmp r0, r6",
-        "bne 2f",
+        "bne 16f",
         "adds r0, #1",
         "cmp r0, r7",
-        "bne 2f",
+        "bne 17f",
         "adds r0, #1",
         "cmp r0, r8",
-        "bne 2f",
+        "bne 18f",
         "adds r0, #1",
         "cmp r0, r9",
-        "bne 2f",
+        "bne 19f",
         "adds r0, #1",
         "cmp r0, r10",
-        "bne 2f",
+        "bne 20f",
         "adds r0, #1",
         "cmp r0, r11",
-        "bne 2f",
+        "bne 21f",
         "adds r0, #1",
         "cmp r0, r12",
-        "bne 2f",
+        "bne 22f",
         "subs r0, #12",
+        // Increment ASM_LOOP_COUNTS[(base >> 28) - 1] without clobbering r0..r12
+        "push {{r0, r1, r2}}",
+        "ldr r1, ={counts}",
+        "lsrs r2, r0, #28",
+        "subs r2, #1",
+        "ldr r0, [r1, r2, lsl #2]",
+        "adds r0, #1",
+        "str r0, [r1, r2, lsl #2]",
+        "pop {{r0, r1, r2}}",
         "b 1b",
-        "2:",
-        // r1 = expected value (in r0), r0 = actual corrupted value?
-        // Pass r0 (expected) in r1 and fail immediately.
-        "mov r1, r0",
-        "b {fail_fn}",
+        "11: cpsid i; mov r3, r1; mov r1, r0; mov r0, r3; movs r2, #1; b {fail_fn}",
+        "12: cpsid i; mov r1, r0; mov r0, r2; movs r2, #2; b {fail_fn}",
+        "13: cpsid i; mov r1, r0; mov r0, r3; movs r2, #3; b {fail_fn}",
+        "14: cpsid i; mov r1, r0; mov r0, r4; movs r2, #4; b {fail_fn}",
+        "15: cpsid i; mov r1, r0; mov r0, r5; movs r2, #5; b {fail_fn}",
+        "16: cpsid i; mov r1, r0; mov r0, r6; movs r2, #6; b {fail_fn}",
+        "17: cpsid i; mov r1, r0; mov r0, r7; movs r2, #7; b {fail_fn}",
+        "18: cpsid i; mov r1, r0; mov r0, r8; movs r2, #8; b {fail_fn}",
+        "19: cpsid i; mov r1, r0; mov r0, r9; movs r2, #9; b {fail_fn}",
+        "20: cpsid i; mov r1, r0; mov r0, r10; movs r2, #10; b {fail_fn}",
+        "21: cpsid i; mov r1, r0; mov r0, r11; movs r2, #11; b {fail_fn}",
+        "22: cpsid i; mov r1, r0; mov r0, r12; movs r2, #12; b {fail_fn}",
+        counts = sym ASM_LOOP_COUNTS,
         fail_fn = sym reg_corrupt_fail,
     );
 }
@@ -246,6 +276,16 @@ pub extern "C" fn ferros_main() -> ! {
 
     #[cfg(not(any(feature = "test-hardfault", feature = "test-panic")))]
     {
+        println!(
+            "CCR.STKALIGN={}, pre-start PRIMASK={}, scheduler_started={}",
+            arch::read_ccr_stkalign(),
+            arch::is_primask_set() as u8,
+            task::is_started()
+        );
+        assert!(arch::read_ccr_stkalign());
+        assert!(arch::is_primask_set());
+        assert!(!task::is_started());
+
         task::create_task(STACK0.take(), yield_task_a, 0);
         task::create_task(STACK1.take(), yield_task_b, 0);
         task::create_returning_task(STACK2.take(), returning_task, 0);

@@ -104,6 +104,12 @@ impl TaskTable {
 }
 
 static TASKS: SyncCell<TaskTable> = SyncCell::new(TaskTable::new());
+static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Return true once `task::start()` has launched the first task.
+pub fn is_started() -> bool {
+    SCHEDULER_STARTED.load(Ordering::Acquire)
+}
 
 /// Create a static task with a caller-supplied `&'static mut TaskStack<N>`.
 pub fn create_task<const N: usize>(
@@ -182,6 +188,9 @@ pub extern "C" fn task_exit_handler() -> ! {
 
 /// Voluntarily yield the CPU to the next ready task.
 pub fn yield_now() {
+    if !is_started() {
+        return;
+    }
     arch::pend_context_switch();
     #[cfg(target_arch = "arm")]
     // SAFETY: Memory/instruction barriers ensure PendSV executes before returning
@@ -205,6 +214,7 @@ pub fn start() -> ! {
         tbl.tasks[0].sp
     });
 
+    SCHEDULER_STARTED.store(true, Ordering::Release);
     arch::start_first_task(first_sp);
 }
 
@@ -241,7 +251,9 @@ pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
 
 /// Called from `SysTick_Handler` to trigger preemptive round-robin switches.
 pub fn on_systick() {
-    arch::pend_context_switch();
+    if is_started() {
+        arch::pend_context_switch();
+    }
 }
 
 /// Return total context switches performed so far.

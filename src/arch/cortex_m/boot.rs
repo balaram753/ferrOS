@@ -52,6 +52,10 @@ unsafe extern "C" {
 /// System Handler Control and State Register (`SCB.SHCSR`).
 #[allow(dead_code)]
 const SCB_SHCSR: *mut u32 = 0xE000_ED24 as *mut u32;
+/// Configuration and Control Register (`SCB.CCR`).
+const SCB_CCR: *mut u32 = 0xE000_ED14 as *mut u32;
+/// `STKALIGN` bit in `SCB.CCR` (8-byte stack alignment on exception entry).
+const CCR_STKALIGN: u32 = 1 << 9;
 /// Configurable Fault Status Register (`SCB.CFSR`).
 const SCB_CFSR: *const u32 = 0xE000_ED28 as *const u32;
 /// HardFault Status Register (`SCB.HFSR`).
@@ -93,6 +97,14 @@ pub unsafe extern "C" fn Reset_Handler() -> ! {
             bss.write_volatile(0);
             bss = bss.add(1);
         }
+
+        // Mask interrupts until `start_first_task()` clears PRIMASK right before SVC,
+        // guaranteeing PendSV cannot run before PSP is valid.
+        core::arch::asm!("cpsid i", options(nomem, nostack));
+
+        // Explicitly set CCR.STKALIGN (bit 9) for 8-byte exception stack alignment.
+        let ccr = SCB_CCR.read_volatile();
+        SCB_CCR.write_volatile(ccr | CCR_STKALIGN);
     }
 
     unsafe extern "C" {
