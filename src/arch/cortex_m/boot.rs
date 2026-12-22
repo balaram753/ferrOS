@@ -10,6 +10,12 @@ use crate::println;
 #[unsafe(no_mangle)]
 pub static RESET_VECTOR: unsafe extern "C" fn() -> ! = Reset_Handler;
 
+unsafe extern "C" {
+    fn SVCall_Handler();
+    fn PendSV_Handler();
+    fn SysTick_Handler();
+}
+
 /// Core Cortex-M3 exception vectors (vectors 2..=15).
 #[unsafe(link_section = ".vector_table.exceptions")]
 #[unsafe(no_mangle)]
@@ -164,19 +170,7 @@ pub unsafe extern "C" fn UsageFault_Handler() {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn SVCall_Handler() {
-    println!("\n[SVCall] Unhandled SVC");
-    exit_qemu(false);
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn DebugMon_Handler() {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PendSV_Handler() {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn SysTick_Handler() {}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Default_Handler() {

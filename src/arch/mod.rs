@@ -81,3 +81,71 @@ pub fn irq_restore(prev_primask: u32) {
     #[cfg(not(target_arch = "arm"))]
     let _ = prev_primask;
 }
+
+/// Configure SVCall, SysTick, and PendSV exception priorities.
+pub fn set_exception_priorities() {
+    #[cfg(target_arch = "arm")]
+    cortex_m::context::set_exception_priorities();
+}
+
+/// Read back `(svcall, systick, pendsv)` priorities from hardware registers.
+pub fn read_exception_priorities() -> (u8, u8, u8) {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::read_exception_priorities()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        (0, 0, 0)
+    }
+}
+
+/// Initialize the hardware tick timer with the given reload value.
+pub fn init_systick(reload: u32) {
+    #[cfg(target_arch = "arm")]
+    cortex_m::context::init_systick(reload);
+    #[cfg(not(target_arch = "arm"))]
+    let _ = reload;
+}
+
+/// Stop the hardware tick timer.
+pub fn stop_systick() {
+    #[cfg(target_arch = "arm")]
+    cortex_m::context::stop_systick();
+}
+
+/// Request a deferred context switch (`PendSV`).
+#[inline]
+pub fn pend_context_switch() {
+    #[cfg(target_arch = "arm")]
+    cortex_m::context::pend_pendsv();
+}
+
+/// Initialize a task's stack with an initial exception + callee-saved frame.
+pub fn init_task_stack(
+    stack_top: usize,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    exit_handler: extern "C" fn() -> !,
+) -> u32 {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::init_task_stack(stack_top, entry, arg, exit_handler)
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let _ = (stack_top, entry, arg, exit_handler);
+        0
+    }
+}
+
+/// Launch the first task via `SVC`.
+pub fn start_first_task(first_psp: u32) -> ! {
+    #[cfg(target_arch = "arm")]
+    cortex_m::context::start_first_task(first_psp);
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let _ = first_psp;
+        loop {}
+    }
+}
