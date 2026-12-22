@@ -31,18 +31,31 @@ function Invoke-FerrosCase {
     Write-Host "PASS [$Name]`n"
 }
 
-Invoke-FerrosCase -Name "stage2-normal" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
-    "CCR.STKALIGN=true, pre-start PRIMASK=1, scheduler_started=false",
-    "Exception priorities: SVCall=0x40, SysTick=0xc0, PendSV=0xe0",
-    "Voluntary yield order check (len=6): PASS",
-    "Task-exit handler count = 1 (expected 1): PASS",
-    "Preemptive switches: total=",
-    "Completed check loops:",
-    "Stage 2 (context switch + round-robin): PASS"
+Write-Host "=== Running host-unit-tests ==="
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$hostOut = (& cargo test --target x86_64-pc-windows-msvc 2>&1 | Out-String)
+$hostExit = $LASTEXITCODE
+$ErrorActionPreference = $prevPref
+Write-Host $hostOut
+if ($hostExit -ne 0) {
+    throw "FAIL [host-unit-tests]: exit code $hostExit"
+}
+Write-Host "PASS [host-unit-tests]`n"
+
+Invoke-FerrosCase -Name "stage3-normal" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
+    "Test 2 (high prio preempt on resume): PASS",
+    "Test 3 (low prio starved while high ready): PASS",
+    "Test 4 (equal-prio RR within 1 slice): PASS",
+    "Test 5 (preempted task stays at front): PASS",
+    "Test 6 (IRQ resume preempts on ISR return): PASS",
+    "Test 7 (suspend/double-resume/set_priority): PASS",
+    "Test 8 (idle iterations",
+    "Stage 3 (32-level priority scheduler): PASS"
 )
 
 Invoke-FerrosCase -Name "stage1-bss-poison" -CargoArgs @("--features", "test-bss-poison") -ExpectedExit 0 -RequiredPatterns @(
-    "Stage 2 (context switch + round-robin): PASS"
+    "Stage 3 (32-level priority scheduler): PASS"
 )
 
 Invoke-FerrosCase -Name "stage1-hardfault" -CargoArgs @("--features", "test-hardfault") -ExpectedExit 1 -RequiredPatterns @(

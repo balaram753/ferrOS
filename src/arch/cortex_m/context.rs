@@ -202,14 +202,33 @@ pub unsafe extern "C" fn PendSV_Handler() {
         "ldmia r0!, {{r4-r11}}",
         "msr psp, r0",
         "bx lr",
-        switch_fn = sym crate::kernel::task::context_switch,
+        switch_fn = sym crate::kernel::sched::context_switch,
     );
 }
 
-/// `SysTick` handler: invokes the kernel tick hook (which pends `PendSV`).
+static SYSTICK_HOOK: SyncCell<Option<fn()>> = SyncCell::new(None);
+
+/// Register an optional hook called on each SysTick (used by Stage 3 idle-wake test).
+pub fn set_systick_hook(hook: Option<fn()>) {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe {
+            *SYSTICK_HOOK.get_mut(cs) = hook;
+        }
+    });
+}
+
+/// `SysTick` handler: invokes the kernel tick hook.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn SysTick_Handler() {
-    crate::kernel::task::on_systick();
+    let hook = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { *SYSTICK_HOOK.get_mut(cs) }
+    });
+    if let Some(f) = hook {
+        f();
+    }
+    crate::kernel::sched::on_systick();
 }
 
 /// Default `ticks` reload for `config::TICK_RATE_HZ` assuming 12 MHz LM3S6965 clock.

@@ -173,3 +173,25 @@ pub fn start_first_task(first_psp: u32) -> ! {
         loop {}
     }
 }
+
+/// Register a handler for NVIC IRQ 0 and enable it.
+pub fn register_irq0(cb: fn()) {
+    #[cfg(target_arch = "arm")]
+    cortex_m::boot::register_irq0(cb);
+    #[cfg(not(target_arch = "arm"))]
+    let _ = cb;
+}
+
+/// Trigger NVIC IRQ 0 via software pending (`NVIC_ISPR0`).
+pub fn pend_irq0() {
+    #[cfg(target_arch = "arm")]
+    cortex_m::boot::pend_irq0();
+}
+
+/// Register an optional SysTick hook.
+pub fn set_systick_hook(hook: Option<fn()>) {
+    #[cfg(target_arch = "arm")]
+    cortex_m::context::set_systick_hook(hook);
+    #[cfg(not(target_arch = "arm"))]
+    let _ = hook;
+}

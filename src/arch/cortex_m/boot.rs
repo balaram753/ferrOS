@@ -39,7 +39,53 @@ pub static EXCEPTIONS: [Option<unsafe extern "C" fn()>; 14] = [
 /// External device interrupts (vectors 16..63).
 #[unsafe(link_section = ".vector_table.interrupts")]
 #[unsafe(no_mangle)]
-pub static INTERRUPTS: [unsafe extern "C" fn(); 48] = [Default_Handler; 48];
+pub static INTERRUPTS: [unsafe extern "C" fn(); 48] = {
+    let mut table: [unsafe extern "C" fn(); 48] = [Default_Handler; 48];
+    table[0] = IRQ0_Handler;
+    table
+};
+
+static IRQ0_CALLBACK: crate::kernel::crit::SyncCell<Option<fn()>> =
+    crate::kernel::crit::SyncCell::new(None);
+
+/// Register a callback for NVIC IRQ 0, set its priority to `0x80`, and enable it.
+pub fn register_irq0(cb: fn()) {
+    const NVIC_ISER0: *mut u32 = 0xE000_E100 as *mut u32;
+    const NVIC_IPR0: *mut u32 = 0xE000_E400 as *mut u32;
+    crate::kernel::crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe {
+            *IRQ0_CALLBACK.get_mut(cs) = Some(cb);
+        }
+    });
+    // SAFETY: `NVIC_IPR0` and `NVIC_ISER0` are standard Cortex-M3 NVIC registers.
+    unsafe {
+        let ipr0 = NVIC_IPR0.read_volatile() & !0xFF;
+        NVIC_IPR0.write_volatile(ipr0 | 0x80);
+        NVIC_ISER0.write_volatile(1 << 0);
+    }
+}
+
+/// Software-pend NVIC IRQ 0 via `NVIC_ISPR0`.
+pub fn pend_irq0() {
+    const NVIC_ISPR0: *mut u32 = 0xE000_E200 as *mut u32;
+    // SAFETY: Writing bit 0 of `NVIC_ISPR0` pends IRQ 0.
+    unsafe {
+        NVIC_ISPR0.write_volatile(1 << 0);
+        core::arch::asm!("dsb", "isb", options(nomem, nostack));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn IRQ0_Handler() {
+    let cb = crate::kernel::crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { *IRQ0_CALLBACK.get_mut(cs) }
+    });
+    if let Some(f) = cb {
+        f();
+    }
+}
 
 unsafe extern "C" {
     static mut _sdata: u32;

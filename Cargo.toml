@@ -16,6 +16,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "ferros"
 path = "src/main.rs"
+test = false
 
 [profile.dev]
 opt-level = 1

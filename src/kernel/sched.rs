@@ -1,0 +1,505 @@
+//! Fixed-priority preemptive scheduler with 32 levels (0 = highest, 31 = idle)
+//! and round-robin time slicing between equal priorities.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use crate::arch;
+use crate::config;
+use crate::kernel::bitmap::ReadyLists;
+use crate::kernel::crit::{self, SyncCell};
+use crate::kernel::task::{STACK_CANARY, STACK_WATERMARK, StaticStack, TaskStack};
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum TaskState {
+    Dormant,
+    Ready,
+    Running,
+    Suspended,
+    Terminated,
+}
+
+#[derive(Copy, Clone)]
+struct Tcb {
+    sp: u32,
+    state: TaskState,
+    prio: u8,
+    slice_remaining: u32,
+    is_idle: bool,
+    stack_top: usize,
+    canary_addr: usize,
+    switch_count: u32,
+}
+
+impl Tcb {
+    const fn empty() -> Self {
+        Self {
+            sp: 0,
+            state: TaskState::Dormant,
+            prio: (config::MAX_PRIORITIES - 1) as u8,
+            slice_remaining: config::TIME_SLICE_TICKS,
+            is_idle: false,
+            stack_top: 0,
+            canary_addr: 0,
+            switch_count: 0,
+        }
+    }
+}
+
+struct Scheduler {
+    tasks: [Tcb; config::MAX_TASKS],
+    ready: ReadyLists<{ config::MAX_TASKS }, { config::MAX_PRIORITIES }>,
+    count: usize,
+    current: usize,
+    idle_id: usize,
+    yield_or_slice_expired: bool,
+    total_switches: u32,
+    exited_count: u32,
+}
+
+impl Scheduler {
+    const fn new() -> Self {
+        Self {
+            tasks: [Tcb::empty(); config::MAX_TASKS],
+            ready: ReadyLists::new(),
+            count: 0,
+            current: 0,
+            idle_id: usize::MAX,
+            yield_or_slice_expired: false,
+            total_switches: 0,
+            exited_count: 0,
+        }
+    }
+}
+
+static SCHED: SyncCell<Scheduler> = SyncCell::new(Scheduler::new());
+static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
+static IDLE_STACK: StaticStack<512> = StaticStack::new();
+static IDLE_ITERATIONS: AtomicU32 = AtomicU32::new(0);
+
+/// Return true once `sched::start()` has launched the first task.
+pub fn is_started() -> bool {
+    SCHEDULER_STARTED.load(Ordering::Acquire)
+}
+
+/// Return how many times the idle loop has executed `wfi`.
+pub fn idle_iterations() -> u32 {
+    IDLE_ITERATIONS.load(Ordering::Relaxed)
+}
+
+extern "C" fn idle_task(_arg: usize) -> ! {
+    loop {
+        IDLE_ITERATIONS.fetch_add(1, Ordering::Relaxed);
+        arch::wfi();
+    }
+}
+
+#[inline]
+fn sync_barrier() {
+    #[cfg(target_arch = "arm")]
+    // SAFETY: Memory/instruction barriers ensure a pended PendSV executes
+    // before returning when interrupts are enabled.
+    unsafe {
+        core::arch::asm!("dsb", "isb", options(nomem, nostack));
+    }
+}
+
+fn create_task_internal<const N: usize>(
+    stack: &'static mut TaskStack<N>,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    prio: u8,
+    is_idle: bool,
+    suspended: bool,
+) -> usize {
+    assert!(
+        N >= config::MPU_GUARD_SIZE + 128,
+        "stack too small for guard + initial frame"
+    );
+    assert!((prio as usize) < config::MAX_PRIORITIES, "invalid priority");
+    if !is_idle {
+        assert!(
+            (prio as usize) < config::MAX_PRIORITIES - 1,
+            "priority 31 is reserved for the idle task"
+        );
+    }
+
+    let base = stack.data.as_mut_ptr() as usize;
+    let top = (base + N) & !7;
+    let canary_addr = (base + config::MPU_GUARD_SIZE + 3) & !3;
+
+    // SAFETY: `stack` is uniquely owned (`&'static mut`) and `canary_addr..top`
+    // lies inside `stack.data`.
+    unsafe {
+        let mut p = (canary_addr + 4) as *mut u32;
+        let end = top as *mut u32;
+        while p < end {
+            p.write_volatile(STACK_WATERMARK);
+            p = p.add(1);
+        }
+        (canary_addr as *mut u32).write_volatile(STACK_CANARY);
+    }
+
+    let sp = arch::init_task_stack(top, entry, arg, task_exit_handler);
+
+    let (id, preempt) = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let id = s.count;
+        assert!(id < config::MAX_TASKS, "exceeded MAX_TASKS");
+        let state = if suspended {
+            TaskState::Suspended
+        } else {
+            TaskState::Ready
+        };
+        s.tasks[id] = Tcb {
+            sp,
+            state,
+            prio,
+            slice_remaining: config::TIME_SLICE_TICKS,
+            is_idle,
+            stack_top: top,
+            canary_addr,
+            switch_count: 0,
+        };
+        s.count += 1;
+        if is_idle {
+            s.idle_id = id;
+        }
+        if !suspended {
+            s.ready.push_back(id as u8, prio);
+        }
+        let preempt = !suspended && is_started() && prio < s.tasks[s.current].prio;
+        if preempt {
+            arch::pend_context_switch();
+        }
+        (id, preempt)
+    });
+
+    if preempt {
+        sync_barrier();
+    }
+    id
+}
+
+/// Create a ready static task at priority `prio` (`0` = highest, `30` = lowest user).
+pub fn create_task<const N: usize>(
+    stack: &'static mut TaskStack<N>,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    prio: u8,
+) -> usize {
+    create_task_internal(stack, entry, arg, prio, false, false)
+}
+
+/// Create a static task in the `Suspended` state.
+pub fn create_suspended<const N: usize>(
+    stack: &'static mut TaskStack<N>,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    prio: u8,
+) -> usize {
+    create_task_internal(stack, entry, arg, prio, false, true)
+}
+
+/// Create a task whose entry function may return normally to `task_exit_handler`.
+pub fn create_returning_task<const N: usize>(
+    stack: &'static mut TaskStack<N>,
+    entry: extern "C" fn(usize),
+    arg: usize,
+    prio: u8,
+) -> usize {
+    // SAFETY: AAPCS/Thumb-2 `fn(usize)` returning via `LR = task_exit_handler`
+    // is ABI-compatible until it returns.
+    let fn_ptr: extern "C" fn(usize) -> ! = unsafe { core::mem::transmute(entry) };
+    create_task_internal(stack, fn_ptr, arg, prio, false, false)
+}
+
+/// Exit the currently running task (called explicitly or via `LR` on return).
+pub extern "C" fn task_exit_handler() -> ! {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let cur = s.current;
+        assert!(!s.tasks[cur].is_idle, "idle task cannot exit");
+        s.tasks[cur].state = TaskState::Terminated;
+        s.exited_count += 1;
+        arch::pend_context_switch();
+    });
+    sync_barrier();
+    loop {
+        arch::wfi();
+    }
+}
+
+/// Voluntarily yield the CPU to the next ready task of equal or higher priority.
+pub fn yield_now() {
+    if !is_started() {
+        return;
+    }
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let cur = s.current;
+        s.tasks[cur].slice_remaining = 0;
+        s.yield_or_slice_expired = true;
+        arch::pend_context_switch();
+    });
+    sync_barrier();
+}
+
+/// Suspend task `id`. Panics if `id` is the idle task.
+pub fn suspend(id: usize) {
+    let need_barrier = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        assert!(id < s.count, "invalid task id");
+        assert!(!s.tasks[id].is_idle, "idle task cannot be suspended");
+        match s.tasks[id].state {
+            TaskState::Ready => {
+                s.ready.remove(id as u8);
+                s.tasks[id].state = TaskState::Suspended;
+                false
+            }
+            TaskState::Running => {
+                s.tasks[id].state = TaskState::Suspended;
+                arch::pend_context_switch();
+                true
+            }
+            TaskState::Suspended | TaskState::Terminated | TaskState::Dormant => false,
+        }
+    });
+    if need_barrier {
+        sync_barrier();
+    }
+}
+
+fn resume_inner(id: usize) -> bool {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        assert!(id < s.count, "invalid task id");
+        if s.tasks[id].state != TaskState::Suspended {
+            return false;
+        }
+        let prio = s.tasks[id].prio;
+        s.tasks[id].state = TaskState::Ready;
+        s.tasks[id].slice_remaining = config::TIME_SLICE_TICKS;
+        s.ready.push_back(id as u8, prio);
+        if is_started() && prio < s.tasks[s.current].prio {
+            arch::pend_context_switch();
+            return true;
+        }
+        false
+    })
+}
+
+/// Resume a suspended task from Thread mode (preempts immediately if higher priority).
+pub fn resume(id: usize) {
+    if resume_inner(id) {
+        sync_barrier();
+    }
+}
+
+/// Resume a suspended task from an ISR (deferred switch via PendSV on ISR return).
+pub fn resume_from_isr(id: usize) {
+    let _ = resume_inner(id);
+}
+
+/// Change task `id`'s priority (`0`..`30`). Panics if `id` is the idle task.
+pub fn set_priority(id: usize, new_prio: u8) {
+    assert!(
+        (new_prio as usize) < config::MAX_PRIORITIES - 1,
+        "priority 31 is reserved for the idle task"
+    );
+    let need_barrier = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        assert!(id < s.count, "invalid task id");
+        assert!(!s.tasks[id].is_idle, "cannot change idle task priority");
+
+        s.tasks[id].prio = new_prio;
+        match s.tasks[id].state {
+            TaskState::Ready => {
+                s.ready.remove(id as u8);
+                s.ready.push_back(id as u8, new_prio);
+                if is_started() && new_prio < s.tasks[s.current].prio {
+                    arch::pend_context_switch();
+                    return true;
+                }
+            }
+            TaskState::Running => {
+                if is_started()
+                    && s.ready.highest_ready().is_some_and(|hp| hp < new_prio)
+                {
+                    arch::pend_context_switch();
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    });
+    if need_barrier {
+        sync_barrier();
+    }
+}
+
+/// Create the idle task at priority 31 and start the highest-priority ready task via `SVC`.
+pub fn start() -> ! {
+    arch::set_exception_priorities();
+    create_task_internal(
+        IDLE_STACK.take(),
+        idle_task,
+        0,
+        (config::MAX_PRIORITIES - 1) as u8,
+        true,
+        false,
+    );
+
+    let first_sp = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let hp = s.ready.highest_ready().expect("no ready tasks");
+        let first = s.ready.pop_front(hp).unwrap() as usize;
+        s.current = first;
+        s.tasks[first].state = TaskState::Running;
+        s.tasks[first].switch_count = 1;
+        s.tasks[first].sp
+    });
+
+    SCHEDULER_STARTED.store(true, Ordering::Release);
+    arch::start_first_task(first_sp);
+}
+
+/// Called by `PendSV_Handler`. Saves `outgoing_sp` and selects the next task.
+#[unsafe(no_mangle)]
+pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec` against interrupts.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let cur = s.current;
+        s.tasks[cur].sp = outgoing_sp;
+
+        if s.tasks[cur].state == TaskState::Running {
+            s.tasks[cur].state = TaskState::Ready;
+            let prio = s.tasks[cur].prio;
+            if s.yield_or_slice_expired || s.tasks[cur].slice_remaining == 0 {
+                s.tasks[cur].slice_remaining = config::TIME_SLICE_TICKS;
+                s.ready.push_back(cur as u8, prio);
+            } else {
+                // Preempted by a higher priority: stay at the front and keep remaining slice.
+                s.ready.push_front(cur as u8, prio);
+            }
+        }
+        s.yield_or_slice_expired = false;
+
+        let hp = s.ready.highest_ready().expect("idle task must be ready");
+        let next = s.ready.pop_front(hp).unwrap() as usize;
+        s.tasks[next].state = TaskState::Running;
+        s.tasks[next].switch_count += 1;
+        s.total_switches += 1;
+        s.current = next;
+        s.tasks[next].sp
+    })
+}
+
+/// Called from `SysTick_Handler` every tick to enforce round-robin time slicing.
+pub fn on_systick() {
+    if !is_started() {
+        return;
+    }
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let cur = s.current;
+        if s.tasks[cur].slice_remaining > 0 {
+            s.tasks[cur].slice_remaining -= 1;
+        }
+        if s.tasks[cur].slice_remaining == 0 {
+            s.yield_or_slice_expired = true;
+            arch::pend_context_switch();
+        } else if s
+            .ready
+            .highest_ready()
+            .is_some_and(|hp| hp < s.tasks[cur].prio)
+        {
+            arch::pend_context_switch();
+        }
+    });
+}
+
+/// Return current running task ID.
+pub fn current_task() -> usize {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).current }
+    })
+}
+
+/// Return task state.
+pub fn task_state(id: usize) -> TaskState {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).tasks[id].state }
+    })
+}
+
+/// Return total context switches performed so far.
+pub fn total_switches() -> u32 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).total_switches }
+    })
+}
+
+/// Return switch count for task `id`.
+pub fn task_switches(id: usize) -> u32 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).tasks[id].switch_count }
+    })
+}
+
+/// Return how many tasks have exited.
+pub fn exited_count() -> u32 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).exited_count }
+    })
+}
+
+/// Check if task `id`'s stack canary (`0xDEAD_BEEF`) is intact.
+pub fn canary_intact(id: usize) -> bool {
+    let canary_addr = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).tasks[id].canary_addr }
+    });
+    // SAFETY: `canary_addr` is 4-byte aligned inside task `id`'s static stack.
+    unsafe { (canary_addr as *const u32).read_volatile() == STACK_CANARY }
+}
+
+/// Return `(used_bytes, usable_bytes)` for task `id`'s stack high-water mark.
+pub fn high_water_mark(id: usize) -> (usize, usize) {
+    let (canary_addr, top) = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let t = &unsafe { SCHED.get_mut(cs) }.tasks[id];
+        (t.canary_addr, t.stack_top)
+    });
+
+    let start = canary_addr + 4;
+    let usable = top - start;
+    let mut p = start as *const u32;
+    let end = top as *const u32;
+
+    // SAFETY: `start..top` lies inside task `id`'s static stack.
+    unsafe {
+        while p < end {
+            if p.read_volatile() != STACK_WATERMARK {
+                break;
+            }
+            p = p.add(1);
+        }
+    }
+    let used = top - (p as usize);
+    (used, usable)
+}
