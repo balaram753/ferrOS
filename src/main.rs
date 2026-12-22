@@ -12,7 +12,9 @@ use ferros::println;
 
 /// Verify `.data` (non-zero initialized) and `.bss` (zero-initialized) were
 /// properly set up by `Reset_Handler`.
+#[unsafe(no_mangle)]
 static INIT_DATA_CHECK: SyncCell<u32> = SyncCell::new(0xCAFE_BABE);
+#[unsafe(no_mangle)]
 static ZERO_BSS_CHECK: SyncCell<u32> = SyncCell::new(0);
 
 #[unsafe(no_mangle)]
@@ -30,7 +32,12 @@ pub extern "C" fn ferros_main() -> ! {
 
     let (data_val, bss_val) = crit::with_crit(|cs| {
         // SAFETY: Single-threaded Stage 1 boot inside a critical section.
-        unsafe { (*INIT_DATA_CHECK.get_mut(cs), *ZERO_BSS_CHECK.get_mut(cs)) }
+        // Volatile reads ensure the compiler does not fold away the check.
+        unsafe {
+            let d = (INIT_DATA_CHECK.get_mut(cs) as *const u32).read_volatile();
+            let b = (ZERO_BSS_CHECK.get_mut(cs) as *const u32).read_volatile();
+            (d, b)
+        }
     });
     println!(".data check = {:#010x} (expected 0xcafebabe)", data_val);
     println!(".bss  check = {:#010x} (expected 0x00000000)", bss_val);
@@ -49,7 +56,12 @@ pub extern "C" fn ferros_main() -> ! {
         }
     }
 
-    #[cfg(not(feature = "test-hardfault"))]
+    #[cfg(feature = "test-panic")]
+    {
+        panic!("deliberate test-panic");
+    }
+
+    #[cfg(not(any(feature = "test-hardfault", feature = "test-panic")))]
     {
         println!("Stage 1 (boot + UART + print + panic + fault dump): PASS");
         arch::exit_qemu(true);

@@ -6,6 +6,8 @@ edition = "2024"
 [features]
 default = []
 test-hardfault = []
+test-panic = []
+test-bss-poison = []
 
 [lib]
 name = "ferros"

@@ -73,6 +73,16 @@ pub unsafe extern "C" fn Reset_Handler() -> ! {
 
         let mut bss = &raw mut _sbss;
         let ebss = &raw mut _ebss;
+
+        #[cfg(feature = "test-bss-poison")]
+        {
+            let mut poison = bss;
+            while poison < ebss {
+                poison.write_volatile(0xA5A5_A5A5);
+                poison = poison.add(1);
+            }
+        }
+
         while bss < ebss {
             bss.write_volatile(0);
             bss = bss.add(1);
