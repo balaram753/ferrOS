@@ -199,7 +199,8 @@ Cortex-M3 on `lm3s6965evb` implements **3 priority bits** (values `0x00`, `0x20`
 
 - **Host unit tests (`cargo test --target x86_64-pc-windows-msvc`)**: Pure logic modules (`ReadyBitmap`, wait/delay list ordering, wrap-safe tick math) are tested on the host.
 - **QEMU integration tests**:
-  - Built with `cargo` on Windows and executed via `qemu-system-arm` inside WSL (`scripts/run-qemu.ps1`) using `-icount shift=5` for deterministic, repeatable timing and a 10-second `timeout` guard.
+  - Built with `cargo` on Windows and executed via `qemu-system-arm` inside WSL (`scripts/run-qemu.ps1`) using `-icount shift=5,sleep=off` for deterministic, repeatable timing and a 10-second `timeout` guard.
+  - QEMU `lm3s6965evb` boots with `SYSCTL.RCC` at its reset state (12 MHz internal oscillator, PLL bypassed). On real hardware, the reset/clock init must configure the PLL / `SYSCTL.RCC` to match `config::CPU_CLOCK_HZ` before starting SysTick.
   - Test interrupts are triggered by pending an unused NVIC IRQ (e.g., IRQ 0 via `NVIC_ISPR0`).
   - Pass/fail is reported over ARM semihosting (`SYS_EXIT`).
 

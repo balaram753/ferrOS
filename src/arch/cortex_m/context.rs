@@ -241,6 +241,14 @@ pub fn in_isr() -> bool {
     ipsr != 0
 }
 
+/// Read LM3S6965 `SYSCTL_RCC` (`0x400F_E060`) and `SYSCTL_RCC2` (`0x400F_E070`).
+pub fn read_rcc() -> (u32, u32) {
+    const SYSCTL_RCC: *const u32 = 0x400F_E060 as *const u32;
+    const SYSCTL_RCC2: *const u32 = 0x400F_E070 as *const u32;
+    // SAFETY: Reading Stellaris SYSCTL RCC/RCC2 registers has no side effects.
+    unsafe { (SYSCTL_RCC.read_volatile(), SYSCTL_RCC2.read_volatile()) }
+}
+
 /// Default `ticks` reload for `config::TICK_RATE_HZ` assuming `config::CPU_CLOCK_HZ`.
 pub const fn default_systick_reload() -> u32 {
     (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) - 1

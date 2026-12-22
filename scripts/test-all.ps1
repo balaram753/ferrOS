@@ -81,7 +81,7 @@ Invoke-FerrosCase -Name "stage3" -CargoArgs @("--features", "test-stage3") -Expe
     "Test 3 (low prio starved while high ready): PASS",
     "Test 4 (equal-prio RR within 1 slice): PASS",
     "Test 5 (preempted task stays at front): PASS",
-    "Test 5b (expire+suspend clears flag for next task): PASS",
+    "Test 5b (expire+suspend clears flag & refills slice on resume): PASS",
     "Test 6 (IRQ resume preempts on ISR return): PASS",
     "Test 7 (suspend/double-resume/set_priority): PASS",
     "Test 8 (idle iterations",

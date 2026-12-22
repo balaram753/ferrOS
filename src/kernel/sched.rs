@@ -502,11 +502,12 @@ pub fn block_current(deadline: Option<u32>) -> WakeReason {
 /// Sleep for at least `ticks` full ticks.
 ///
 /// `sleep(0)` yields to equal-priority ready tasks without blocking.
-/// Panics if `ticks > 2^31 - 1`, or if called from an ISR, critical section, or idle task.
+/// Panics if `ticks > 2^31 - 2` (since `ticks + 1` must fit in `2^31 - 1`),
+/// or if called from an ISR, critical section, or idle task.
 pub fn sleep(ticks: u32) {
     assert!(
-        ticks <= MAX_DELAY_TICKS,
-        "sleep duration exceeds MAX_DELAY_TICKS (2^31 - 1)"
+        ticks <= MAX_DELAY_TICKS - 1,
+        "sleep duration exceeds 2^31 - 2"
     );
     if ticks == 0 {
         assert!(!arch::in_isr(), "cannot sleep inside an ISR");
@@ -518,18 +519,18 @@ pub fn sleep(ticks: u32) {
         return;
     }
 
-    // Add 1 (capped at MAX_DELAY_TICKS) so we always wait at least `ticks` full
-    // tick intervals even if called just before a SysTick edge.
-    let wait = ticks.saturating_add(1).min(MAX_DELAY_TICKS);
+    // Add 1 so we always wait at least `ticks` full tick intervals even if
+    // called just before a SysTick edge.
     let now = tick_count();
-    let deadline = now.wrapping_add(wait);
+    let deadline = now.wrapping_add(ticks + 1);
     let _ = block_current(Some(deadline));
 }
 
 /// Sleep until `last_wake + period` for drift-free periodic execution.
 ///
-/// Returns `true` if woken on time, or `false` if the deadline was already
-/// missed (in which case it does not block and advances `*last_wake` to `now`).
+/// Returns `true` if woken on time (advancing `*last_wake` to `last_wake + period`),
+/// or `false` if the deadline was already missed (in which case it does not
+/// block and resets `*last_wake = now` to prevent a burst of catch-up wakes).
 pub fn sleep_until(last_wake: &mut u32, period: u32) -> bool {
     assert!(
         period > 0 && period <= MAX_DELAY_TICKS,

@@ -136,6 +136,18 @@ pub fn in_isr() -> bool {
     }
 }
 
+/// Read `(RCC, RCC2)` clock control registers.
+pub fn read_rcc() -> (u32, u32) {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::read_rcc()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        (0, 0)
+    }
+}
+
 /// Initialize the hardware tick timer with the given reload value.
 pub fn init_systick(reload: u32) {
     #[cfg(target_arch = "arm")]

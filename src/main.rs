@@ -405,11 +405,28 @@ mod stage3_tests {
                 }
                 crit::with_crit(|_| {
                     while sched::task_slice_remaining(peer_a) > 0 {
-                        // Wait for SysTick pending? Instead, directly call on_systick
-                        // while interrupts are masked, then suspend!
                         sched::on_systick();
                     }
                 });
+                sched::suspend(peer_a);
+            } else if EXPIRE_SUSPEND_MODE.load(Ordering::Acquire) == 2 {
+                // Resumed after suspending with slice_remaining == 0: must have full slice!
+                let rem0 = sched::task_slice_remaining(peer_a);
+                assert_eq!(
+                    rem0,
+                    config::TIME_SLICE_TICKS,
+                    "peer_a did not get full slice on resume: {}",
+                    rem0
+                );
+                // Consume 1 tick, preempt with preemptor, verify peer_a keeps place & slice
+                while sched::task_slice_remaining(peer_a) == config::TIME_SLICE_TICKS {
+                    core::hint::spin_loop();
+                }
+                log_push(b'A');
+                sched::resume(preemptor);
+                let rem1 = sched::task_slice_remaining(peer_a);
+                assert!(rem1 > 0 && rem1 < config::TIME_SLICE_TICKS, "rem1={}", rem1);
+                log_push(b'a');
                 sched::suspend(peer_a);
             } else {
                 log_push(b'1');
@@ -442,6 +459,13 @@ mod stage3_tests {
                     rem
                 );
                 log_push(b'b');
+                EXPIRE_SUSPEND_MODE.store(0, Ordering::Release);
+                sched::set_priority(sup, 5);
+                // `sup` (prio 5) preempts immediately and suspends `peer_b`
+            } else if EXPIRE_SUSPEND_MODE.load(Ordering::Acquire) == 2 {
+                // peer_a was resumed after its slice hit 0: verify it has a full slice
+                // and keeps its place at the front when preempted by preemptor!
+                log_push(b'B');
                 EXPIRE_SUSPEND_MODE.store(0, Ordering::Release);
                 sched::set_priority(sup, 5);
                 sched::suspend(peer_b);
@@ -527,6 +551,7 @@ mod stage3_tests {
 
         // Test 5b: Slice expires just as peer_a suspends -> yield_or_slice_expired
         // is cleared on switch so peer_b still keeps its place & slice when preempted!
+        // Then resume peer_a and verify it gets a full slice and keeps its place.
         log_clear();
         EXPIRE_SUSPEND_MODE.store(1, Ordering::Release);
         sched::resume(peer_a);
@@ -536,8 +561,31 @@ mod stage3_tests {
         sched::set_priority(sup, 15);
         arch::stop_systick();
         sched::suspend(rr0);
+        sched::suspend(peer_b);
         assert!(log_matches(b"BPb"), "Test 5b failed: slice-expire+suspend leaked flag");
-        println!("Test 5b (expire+suspend clears flag for next task): PASS");
+
+        // Extend Test 5b: resume peer_a (which suspended with slice_remaining == 0)
+        log_clear();
+        EXPIRE_SUSPEND_MODE.store(2, Ordering::Release);
+        sched::resume(peer_a);
+        sched::resume(peer_b);
+        arch::init_systick(1199);
+        sched::set_priority(sup, 15);
+        arch::stop_systick();
+        if !log_matches(b"APaB") {
+            let mut tmp = [0u8; 16];
+            let len = crit::with_crit(|cs| {
+                // SAFETY: Protected by `CritSec`.
+                let l = unsafe { LOG.get_mut(cs) };
+                tmp[..l.len].copy_from_slice(&l.buf[..l.len]);
+                l.len
+            });
+            panic!(
+                "Test 5b ext failed: peer_a lost slice or place (log={:?})",
+                core::str::from_utf8(&tmp[..len])
+            );
+        }
+        println!("Test 5b (expire+suspend clears flag & refills slice on resume): PASS");
 
         // Test 6: Pended test IRQ resumes high task before interrupted task continues
         arch::register_irq0(irq0_handler);
@@ -748,9 +796,12 @@ mod stage4_tests {
 
     extern "C" fn supervisor_task(_arg: usize) -> ! {
         let (_sup, w0, w1, w2, busy, susp) = get_ids();
+        let (rcc, rcc2) = arch::read_rcc();
         let reload = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) - 1;
         println!(
-            "SysTick: cpu_clock={} Hz, tick_rate={} Hz, reload={} (cpu_clock / tick_rate - 1)",
+            "RCC={:#010x}, RCC2={:#010x}; SysTick: cpu_clock={} Hz, tick_rate={} Hz, reload={} (cpu_clock / tick_rate - 1)",
+            rcc,
+            rcc2,
             config::CPU_CLOCK_HZ,
             config::TICK_RATE_HZ,
             reload
@@ -814,22 +865,30 @@ mod stage4_tests {
             start, last_wake
         );
 
+        // Test 3b: Give the task ~3 ticks of work per cycle, and report drift
+        // from work separately from the +1 tick rounding of sleep(period).
+        let mut work_ticks = 0u32;
         let drift_start = sched::tick_count();
         for _ in 0..20u32 {
-            for _ in 0..1200 {
+            let wt0 = sched::tick_count();
+            while sched::tick_count().wrapping_sub(wt0) < 3 {
                 core::hint::spin_loop();
             }
+            let wt1 = sched::tick_count();
+            work_ticks += wt1.wrapping_sub(wt0);
             sched::sleep(period);
         }
         let drift_elapsed = sched::tick_count().wrapping_sub(drift_start);
+        let ideal = 20 * period;
+        let rounding_drift = drift_elapsed.saturating_sub(ideal + work_ticks);
         assert!(
-            drift_elapsed > 20 * period,
+            drift_elapsed >= ideal + work_ticks,
             "plain sleep did not drift as expected: {}",
             drift_elapsed
         );
         println!(
-            "Test 3b (plain sleep drifts: 20 * {} = 40 vs actual {}): PASS",
-            period, drift_elapsed
+            "Test 3b (plain sleep drifts: ideal={}, work_ticks={}, +1_rounding={}, total={}): PASS",
+            ideal, work_ticks, rounding_drift, drift_elapsed
         );
 
         // Test 4: Tick counter wraparound across u32::MAX
