@@ -43,19 +43,16 @@ if ($hostExit -ne 0) {
 }
 Write-Host "PASS [host-unit-tests]`n"
 
-Invoke-FerrosCase -Name "stage3-normal" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
-    "Test 2 (high prio preempt on resume): PASS",
-    "Test 3 (low prio starved while high ready): PASS",
-    "Test 4 (equal-prio RR within 1 slice): PASS",
-    "Test 5 (preempted task stays at front): PASS",
-    "Test 6 (IRQ resume preempts on ISR return): PASS",
-    "Test 7 (suspend/double-resume/set_priority): PASS",
-    "Test 8 (idle iterations",
-    "Stage 3 (32-level priority scheduler): PASS"
+Invoke-FerrosCase -Name "stage1-normal" -CargoArgs @("--features", "test-stage1") -ExpectedExit 0 -RequiredPatterns @(
+    ".data check = 0xcafebabe",
+    ".bss  check = 0x00000000",
+    "Stage 1 (boot + UART + print + panic + fault dump): PASS"
 )
 
-Invoke-FerrosCase -Name "stage1-bss-poison" -CargoArgs @("--features", "test-bss-poison") -ExpectedExit 0 -RequiredPatterns @(
-    "Stage 3 (32-level priority scheduler): PASS"
+Invoke-FerrosCase -Name "stage1-bss-poison" -CargoArgs @("--features", "test-stage1,test-bss-poison") -ExpectedExit 0 -RequiredPatterns @(
+    ".data check = 0xcafebabe",
+    ".bss  check = 0x00000000",
+    "Stage 1 (boot + UART + print + panic + fault dump): PASS"
 )
 
 Invoke-FerrosCase -Name "stage1-hardfault" -CargoArgs @("--features", "test-hardfault") -ExpectedExit 1 -RequiredPatterns @(
@@ -67,6 +64,28 @@ Invoke-FerrosCase -Name "stage1-hardfault" -CargoArgs @("--features", "test-hard
 Invoke-FerrosCase -Name "stage1-panic" -CargoArgs @("--features", "test-panic") -ExpectedExit 1 -RequiredPatterns @(
     "[KERNEL PANIC]",
     "deliberate test-panic"
+)
+
+Invoke-FerrosCase -Name "stage2" -CargoArgs @("--features", "test-stage2") -ExpectedExit 0 -RequiredPatterns @(
+    "CCR.STKALIGN=true, pre-start PRIMASK=1, scheduler_started=false",
+    "Exception priorities: SVCall=0x40, SysTick=0xc0, PendSV=0xe0",
+    "Voluntary yield order check (len=6): PASS",
+    "Task-exit handler count = 1 (expected 1): PASS",
+    "Preemptive switches: total=",
+    "Completed check loops:",
+    "Stage 2 (context switch + round-robin): PASS"
+)
+
+Invoke-FerrosCase -Name "stage3" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
+    "Test 2 (high prio preempt on resume): PASS",
+    "Test 3 (low prio starved while high ready): PASS",
+    "Test 4 (equal-prio RR within 1 slice): PASS",
+    "Test 5 (preempted task stays at front): PASS",
+    "Test 5b (expire+suspend clears flag for next task): PASS",
+    "Test 6 (IRQ resume preempts on ISR return): PASS",
+    "Test 7 (suspend/double-resume/set_priority): PASS",
+    "Test 8 (idle iterations",
+    "Stage 3 (32-level priority scheduler): PASS"
 )
 
 Write-Host "ALL TESTS PASSED"

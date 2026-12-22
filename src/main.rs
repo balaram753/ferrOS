@@ -1,16 +1,18 @@
-//! `ferros` kernel binary entry point (Stage 3: 32-level priority scheduler).
+//! `ferros` kernel binary entry point.
+//!
+//! Feature flags select earlier stage test suites (`test-stage1`, `test-stage2`,
+//! `test-hardfault`, `test-panic`) so `scripts/test-all.ps1` never drops
+//! regression coverage as new stages are added.
 
 #![no_std]
 #![no_main]
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use ferros::arch;
+#[cfg(feature = "test-stage1")]
 use ferros::config;
 use ferros::kernel::crit::{self, SyncCell};
-use ferros::kernel::sched::{self, TaskState};
-use ferros::kernel::task::StaticStack;
 use ferros::println;
 
 #[unsafe(no_mangle)]
@@ -18,312 +20,578 @@ static INIT_DATA_CHECK: SyncCell<u32> = SyncCell::new(0xCAFE_BABE);
 #[unsafe(no_mangle)]
 static ZERO_BSS_CHECK: SyncCell<u32> = SyncCell::new(0);
 
-static STACK_SUP: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
-static STACK_HIGH: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
-static STACK_LOW: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
-static STACK_RR0: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
-static STACK_RR1: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
-static STACK_RR2: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
-static STACK_PEERA: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
-static STACK_PEERB: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
-static STACK_PREEMPT: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+#[cfg(feature = "test-stage2")]
+mod stage2_tests {
+    use core::arch::naked_asm;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use ferros::arch;
+    use ferros::config;
+    use ferros::kernel::crit::{self, SyncCell};
+    use ferros::kernel::sched;
+    use ferros::kernel::task::StaticStack;
+    use ferros::println;
 
-struct TaskIds {
-    sup: usize,
-    high: usize,
-    low: usize,
-    rr0: usize,
-    rr1: usize,
-    rr2: usize,
-    peer_a: usize,
-    peer_b: usize,
-    preemptor: usize,
-}
+    static STACK0: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK1: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK2: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK3: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK4: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK5: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
 
-static IDS: SyncCell<TaskIds> = SyncCell::new(TaskIds {
-    sup: 0,
-    high: 0,
-    low: 0,
-    rr0: 0,
-    rr1: 0,
-    rr2: 0,
-    peer_a: 0,
-    peer_b: 0,
-    preemptor: 0,
-});
+    struct YieldLog {
+        buf: [u8; 8],
+        len: usize,
+    }
 
-struct EventLog {
-    buf: [u8; 16],
-    len: usize,
-}
-
-static LOG: SyncCell<EventLog> = SyncCell::new(EventLog {
-    buf: [0; 16],
-    len: 0,
-});
-
-fn log_clear() {
-    crit::with_crit(|cs| {
-        // SAFETY: Protected by `CritSec`.
-        unsafe { LOG.get_mut(cs).len = 0 };
+    static YIELD_LOG: SyncCell<YieldLog> = SyncCell::new(YieldLog {
+        buf: [0; 8],
+        len: 0,
     });
-}
 
-fn log_push(b: u8) {
-    crit::with_crit(|cs| {
-        // SAFETY: Protected by `CritSec`.
-        let l = unsafe { LOG.get_mut(cs) };
-        if l.len < l.buf.len() {
-            l.buf[l.len] = b;
-            l.len += 1;
+    #[unsafe(no_mangle)]
+    static ASM_LOOP_COUNTS: [AtomicU32; 3] = [
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+    ];
+
+    fn record_yield(ch: u8) {
+        crit::with_crit(|cs| {
+            // SAFETY: Protected by `CritSec`.
+            let log = unsafe { YIELD_LOG.get_mut(cs) };
+            if log.len < log.buf.len() {
+                log.buf[log.len] = ch;
+                log.len += 1;
+            }
+        });
+    }
+
+    extern "C" fn yield_task_a(_arg: usize) -> ! {
+        let (svc, systick, pendsv) = arch::read_exception_priorities();
+        println!(
+            "Exception priorities: SVCall={:#04x}, SysTick={:#04x}, PendSV={:#04x}",
+            svc, systick, pendsv
+        );
+        assert_eq!(svc, 0x40);
+        assert_eq!(systick, 0xC0);
+        assert_eq!(pendsv, 0xE0);
+
+        for _ in 0..3 {
+            record_yield(b'A');
+            sched::yield_now();
         }
-    });
-}
 
-fn log_matches(expected: &[u8]) -> bool {
-    crit::with_crit(|cs| {
-        // SAFETY: Protected by `CritSec`.
-        let l = unsafe { LOG.get_mut(cs) };
-        &l.buf[..l.len] == expected
-    })
-}
+        let (ok, len) = crit::with_crit(|cs| {
+            // SAFETY: Protected by `CritSec`.
+            let log = unsafe { YIELD_LOG.get_mut(cs) };
+            (&log.buf[..6] == b"ABABAB", log.len)
+        });
+        println!(
+            "Voluntary yield order check (len={}): {}",
+            len,
+            if ok { "PASS" } else { "FAIL" }
+        );
+        assert!(ok, "voluntary yield order mismatch");
 
-fn ids() -> (usize, usize, usize, usize, usize, usize, usize, usize, usize) {
-    crit::with_crit(|cs| {
-        // SAFETY: Read-only after init.
-        let i = unsafe { IDS.get_mut(cs) };
-        (
-            i.sup, i.high, i.low, i.rr0, i.rr1, i.rr2, i.peer_a, i.peer_b, i.preemptor,
-        )
-    })
-}
+        let exited = sched::exited_count();
+        println!(
+            "Task-exit handler count = {} (expected 1): {}",
+            exited,
+            if exited == 1 { "PASS" } else { "FAIL" }
+        );
+        assert_eq!(exited, 1, "returning task did not reach task_exit_handler");
 
-static LOW_COUNTER: AtomicU32 = AtomicU32::new(0);
-static RR_DONE: AtomicU32 = AtomicU32::new(0);
-static IRQ_TEST_MODE: AtomicU32 = AtomicU32::new(0);
-static IDLE_WAKE_TICKS: AtomicU32 = AtomicU32::new(0);
+        let t_asm0 = sched::create_task(STACK3.take(), reg_loop_task, 0x1000_0000, 10);
+        let t_asm1 = sched::create_task(STACK4.take(), reg_loop_task, 0x2000_0000, 10);
+        let t_asm2 = sched::create_task(STACK5.take(), reg_loop_task, 0x3000_0000, 10);
+        arch::init_systick(1199);
 
-extern "C" fn high_task(_arg: usize) -> ! {
-    loop {
-        log_push(b'H');
-        let me = sched::current_task();
-        sched::suspend(me);
+        while sched::total_switches() < 10_000 {
+            sched::yield_now();
+        }
+        arch::stop_systick();
+
+        let total = sched::total_switches();
+        let s3 = sched::task_switches(t_asm0);
+        let s4 = sched::task_switches(t_asm1);
+        let s5 = sched::task_switches(t_asm2);
+        let l0 = ASM_LOOP_COUNTS[0].load(Ordering::Relaxed);
+        let l1 = ASM_LOOP_COUNTS[1].load(Ordering::Relaxed);
+        let l2 = ASM_LOOP_COUNTS[2].load(Ordering::Relaxed);
+        println!(
+            "Preemptive switches: total={}, asm0={}, asm1={}, asm2={}",
+            total, s3, s4, s5
+        );
+        println!("Completed check loops: asm0={}, asm1={}, asm2={}", l0, l1, l2);
+        assert!(total >= 10_000);
+        assert!(s3 > 0 && s4 > 0 && s5 > 0);
+        assert!(l0 > 0 && l1 > 0 && l2 > 0);
+
+        println!("Stack canaries & high-water marks:");
+        for id in [0, 1, 2, t_asm0, t_asm1, t_asm2] {
+            let intact = sched::canary_intact(id);
+            let (used, usable) = sched::high_water_mark(id);
+            println!(
+                "  task {}: canary={}, high-water={}/{} bytes",
+                id,
+                if intact { "OK" } else { "CORRUPT" },
+                used,
+                usable
+            );
+            assert!(intact, "stack canary corrupted");
+        }
+
+        println!("Stage 2 (context switch + round-robin): PASS");
+        arch::exit_qemu(true);
+    }
+
+    extern "C" fn yield_task_b(_arg: usize) -> ! {
+        for _ in 0..3 {
+            record_yield(b'B');
+            sched::yield_now();
+        }
+        loop {
+            sched::yield_now();
+        }
+    }
+
+    extern "C" fn returning_task(_arg: usize) {}
+
+    extern "C" fn reg_corrupt_fail(got: u32, expected: u32, reg_num: u32) -> ! {
+        arch::stop_systick();
+        let task_idx = expected >> 28;
+        println!(
+            "FAIL: asm task {} reg r{} corrupted! got={:#010x}, expected={:#010x}",
+            task_idx, reg_num, got, expected
+        );
+        arch::exit_qemu(false);
+    }
+
+    #[unsafe(naked)]
+    extern "C" fn reg_loop_task(_arg: usize) -> ! {
+        naked_asm!(
+            "adds r1, r0, #1",
+            "adds r2, r0, #2",
+            "adds r3, r0, #3",
+            "adds r4, r0, #4",
+            "adds r5, r0, #5",
+            "adds r6, r0, #6",
+            "adds r7, r0, #7",
+            "adds r8, r0, #8",
+            "adds r9, r0, #9",
+            "adds r10, r0, #10",
+            "adds r11, r0, #11",
+            "adds r12, r0, #12",
+            "1:",
+            "adds r0, #1",
+            "cmp r0, r1",
+            "bne 11f",
+            "adds r0, #1",
+            "cmp r0, r2",
+            "bne 12f",
+            "adds r0, #1",
+            "cmp r0, r3",
+            "bne 13f",
+            "adds r0, #1",
+            "cmp r0, r4",
+            "bne 14f",
+            "adds r0, #1",
+            "cmp r0, r5",
+            "bne 15f",
+            "adds r0, #1",
+            "cmp r0, r6",
+            "bne 16f",
+            "adds r0, #1",
+            "cmp r0, r7",
+            "bne 17f",
+            "adds r0, #1",
+            "cmp r0, r8",
+            "bne 18f",
+            "adds r0, #1",
+            "cmp r0, r9",
+            "bne 19f",
+            "adds r0, #1",
+            "cmp r0, r10",
+            "bne 20f",
+            "adds r0, #1",
+            "cmp r0, r11",
+            "bne 21f",
+            "adds r0, #1",
+            "cmp r0, r12",
+            "bne 22f",
+            "subs r0, #12",
+            "push {{r0, r1, r2}}",
+            "ldr r1, ={counts}",
+            "lsrs r2, r0, #28",
+            "subs r2, #1",
+            "ldr r0, [r1, r2, lsl #2]",
+            "adds r0, #1",
+            "str r0, [r1, r2, lsl #2]",
+            "pop {{r0, r1, r2}}",
+            "b 1b",
+            "11: cpsid i; mov r3, r1; mov r1, r0; mov r0, r3; movs r2, #1; b {fail_fn}",
+            "12: cpsid i; mov r1, r0; mov r0, r2; movs r2, #2; b {fail_fn}",
+            "13: cpsid i; mov r1, r0; mov r0, r3; movs r2, #3; b {fail_fn}",
+            "14: cpsid i; mov r1, r0; mov r0, r4; movs r2, #4; b {fail_fn}",
+            "15: cpsid i; mov r1, r0; mov r0, r5; movs r2, #5; b {fail_fn}",
+            "16: cpsid i; mov r1, r0; mov r0, r6; movs r2, #6; b {fail_fn}",
+            "17: cpsid i; mov r1, r0; mov r0, r7; movs r2, #7; b {fail_fn}",
+            "18: cpsid i; mov r1, r0; mov r0, r8; movs r2, #8; b {fail_fn}",
+            "19: cpsid i; mov r1, r0; mov r0, r9; movs r2, #9; b {fail_fn}",
+            "20: cpsid i; mov r1, r0; mov r0, r10; movs r2, #10; b {fail_fn}",
+            "21: cpsid i; mov r1, r0; mov r0, r11; movs r2, #11; b {fail_fn}",
+            "22: cpsid i; mov r1, r0; mov r0, r12; movs r2, #12; b {fail_fn}",
+            counts = sym ASM_LOOP_COUNTS,
+            fail_fn = sym reg_corrupt_fail,
+        );
+    }
+
+    pub fn run() -> ! {
+        println!(
+            "CCR.STKALIGN={}, pre-start PRIMASK={}, scheduler_started={}",
+            arch::read_ccr_stkalign(),
+            arch::is_primask_set() as u8,
+            sched::is_started()
+        );
+        assert!(arch::read_ccr_stkalign());
+        assert!(arch::is_primask_set());
+        assert!(!sched::is_started());
+
+        sched::create_task(STACK0.take(), yield_task_a, 0, 10);
+        sched::create_task(STACK1.take(), yield_task_b, 0, 10);
+        sched::create_returning_task(STACK2.take(), returning_task, 0, 10);
+        sched::start();
     }
 }
 
-extern "C" fn low_task(_arg: usize) -> ! {
-    loop {
-        LOW_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if sched::task_state(sched::current_task()) == TaskState::Running {
-            let (_, _, low_id, ..) = ids();
-            // If we were boosted for Test 7, log and drop back to prio 20
-            if LOW_COUNTER.load(Ordering::Relaxed) > 0 && IRQ_TEST_MODE.load(Ordering::Relaxed) == 7
-            {
+#[cfg(not(any(
+    feature = "test-stage1",
+    feature = "test-stage2",
+    feature = "test-hardfault",
+    feature = "test-panic"
+)))]
+mod stage3_tests {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use ferros::arch;
+    use ferros::config;
+    use ferros::kernel::crit::{self, SyncCell};
+    use ferros::kernel::sched::{self, TaskState};
+    use ferros::kernel::task::StaticStack;
+    use ferros::println;
+
+    static STACK_SUP: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_HIGH: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_LOW: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_RR0: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_RR1: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_RR2: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_PEERA: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_PEERB: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_PREEMPT: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+
+    struct TaskIds {
+        sup: usize,
+        high: usize,
+        low: usize,
+        rr0: usize,
+        rr1: usize,
+        rr2: usize,
+        peer_a: usize,
+        peer_b: usize,
+        preemptor: usize,
+    }
+
+    static IDS: SyncCell<TaskIds> = SyncCell::new(TaskIds {
+        sup: 0,
+        high: 0,
+        low: 0,
+        rr0: 0,
+        rr1: 0,
+        rr2: 0,
+        peer_a: 0,
+        peer_b: 0,
+        preemptor: 0,
+    });
+
+    struct EventLog {
+        buf: [u8; 16],
+        len: usize,
+    }
+
+    static LOG: SyncCell<EventLog> = SyncCell::new(EventLog {
+        buf: [0; 16],
+        len: 0,
+    });
+
+    fn log_clear() {
+        crit::with_crit(|cs| {
+            // SAFETY: Protected by `CritSec`.
+            unsafe { LOG.get_mut(cs).len = 0 };
+        });
+    }
+
+    fn log_push(b: u8) {
+        crit::with_crit(|cs| {
+            // SAFETY: Protected by `CritSec`.
+            let l = unsafe { LOG.get_mut(cs) };
+            if l.len < l.buf.len() {
+                l.buf[l.len] = b;
+                l.len += 1;
+            }
+        });
+    }
+
+    fn log_matches(expected: &[u8]) -> bool {
+        crit::with_crit(|cs| {
+            // SAFETY: Protected by `CritSec`.
+            let l = unsafe { LOG.get_mut(cs) };
+            &l.buf[..l.len] == expected
+        })
+    }
+
+    fn ids() -> (usize, usize, usize, usize, usize, usize, usize, usize, usize) {
+        crit::with_crit(|cs| {
+            // SAFETY: Read-only after init.
+            let i = unsafe { IDS.get_mut(cs) };
+            (
+                i.sup, i.high, i.low, i.rr0, i.rr1, i.rr2, i.peer_a, i.peer_b, i.preemptor,
+            )
+        })
+    }
+
+    static LOW_COUNTER: AtomicU32 = AtomicU32::new(0);
+    static RR_DONE: AtomicU32 = AtomicU32::new(0);
+    static IRQ_TEST_MODE: AtomicU32 = AtomicU32::new(0);
+    static IDLE_WAKE_TICKS: AtomicU32 = AtomicU32::new(0);
+    static EXPIRE_SUSPEND_MODE: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn high_task(_arg: usize) -> ! {
+        loop {
+            log_push(b'H');
+            let me = sched::current_task();
+            sched::suspend(me);
+        }
+    }
+
+    extern "C" fn low_task(_arg: usize) -> ! {
+        loop {
+            LOW_COUNTER.fetch_add(1, Ordering::Relaxed);
+            if IRQ_TEST_MODE.load(Ordering::Relaxed) == 7 {
+                let (_, _, low_id, ..) = ids();
                 log_push(b'L');
                 IRQ_TEST_MODE.store(0, Ordering::Relaxed);
                 sched::set_priority(low_id, 20);
             }
         }
     }
-}
 
-extern "C" fn rr_task(arg: usize) -> ! {
-    let (sup, .., rr0, _, _, _, _, _) = ids();
-    loop {
-        if arg == 0 && RR_DONE.load(Ordering::Acquire) == 0 {
-            if sched::task_switches(rr0) >= 30 {
-                RR_DONE.store(1, Ordering::Release);
+    extern "C" fn rr_task(arg: usize) -> ! {
+        let (sup, .., rr0, _, _, _, _, _) = ids();
+        loop {
+            if arg == 0 && RR_DONE.load(Ordering::Acquire) == 0 {
+                if sched::task_switches(rr0) >= 30 {
+                    RR_DONE.store(1, Ordering::Release);
+                    sched::set_priority(sup, 5);
+                }
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    extern "C" fn peer_a_task(_arg: usize) -> ! {
+        let (sup, .., peer_a, _, preemptor) = ids();
+        loop {
+            if EXPIRE_SUSPEND_MODE.load(Ordering::Acquire) == 1 {
+                // Spin until our slice is 1 tick away from expiry, then trigger
+                // SysTick (inside a critical section) right before self-suspending,
+                // so yield_or_slice_expired is set as peer_a suspends!
+                while sched::task_slice_remaining(peer_a) > 1 {
+                    core::hint::spin_loop();
+                }
+                crit::with_crit(|_| {
+                    while sched::task_slice_remaining(peer_a) > 0 {
+                        // Wait for SysTick pending? Instead, directly call on_systick
+                        // while interrupts are masked, then suspend!
+                        sched::on_systick();
+                    }
+                });
+                sched::suspend(peer_a);
+            } else {
+                log_push(b'1');
+                sched::resume(preemptor);
+                log_push(b'2');
+                sched::yield_now();
                 sched::set_priority(sup, 5);
+                sched::suspend(peer_a);
             }
         }
-        // Busy spin so only SysTick time-slicing rotates us
-        core::hint::spin_loop();
     }
-}
 
-extern "C" fn peer_a_task(_arg: usize) -> ! {
-    let (sup, .., peer_a, _, preemptor) = ids();
-    log_push(b'1');
-    sched::resume(preemptor);
-    log_push(b'2');
-    sched::yield_now();
-    sched::set_priority(sup, 5);
-    sched::suspend(peer_a);
-    loop {
-        sched::yield_now();
+    extern "C" fn peer_b_task(_arg: usize) -> ! {
+        let (sup, _, _, _, _, _, _, peer_b, preemptor) = ids();
+        loop {
+            if EXPIRE_SUSPEND_MODE.load(Ordering::Acquire) == 1 {
+                log_push(b'B');
+                // Consume 1 tick so slice_remaining < TIME_SLICE_TICKS, then
+                // preempt peer_b mid-slice; peer_b must stay at front with rem=9!
+                while sched::task_slice_remaining(peer_b) == config::TIME_SLICE_TICKS {
+                    core::hint::spin_loop();
+                }
+                let before_rem = sched::task_slice_remaining(peer_b);
+                sched::resume(preemptor);
+                let rem = sched::task_slice_remaining(peer_b);
+                assert!(
+                    rem > 0 && rem <= before_rem && rem < config::TIME_SLICE_TICKS,
+                    "slice not preserved: before={}, after={}",
+                    before_rem,
+                    rem
+                );
+                log_push(b'b');
+                EXPIRE_SUSPEND_MODE.store(0, Ordering::Release);
+                sched::set_priority(sup, 5);
+                sched::suspend(peer_b);
+            } else {
+                log_push(b'B');
+                sched::suspend(peer_b);
+            }
+        }
     }
-}
 
-extern "C" fn peer_b_task(_arg: usize) -> ! {
-    let (_, _, _, _, _, _, _, peer_b, _) = ids();
-    log_push(b'B');
-    sched::suspend(peer_b);
-    loop {
-        sched::yield_now();
+    extern "C" fn preemptor_task(_arg: usize) -> ! {
+        loop {
+            log_push(b'P');
+            let me = sched::current_task();
+            sched::suspend(me);
+        }
     }
-}
 
-extern "C" fn preemptor_task(_arg: usize) -> ! {
-    log_push(b'P');
-    let me = sched::current_task();
-    sched::suspend(me);
-    loop {
-        sched::yield_now();
+    fn irq0_handler() {
+        let (sup, high, ..) = ids();
+        match IRQ_TEST_MODE.load(Ordering::Acquire) {
+            6 => sched::resume_from_isr(high),
+            8 => sched::resume_from_isr(sup),
+            _ => {}
+        }
     }
-}
 
-fn irq0_handler() {
-    let (sup, high, ..) = ids();
-    match IRQ_TEST_MODE.load(Ordering::Acquire) {
-        6 => sched::resume_from_isr(high),
-        8 => sched::resume_from_isr(sup),
-        _ => {}
+    fn systick_idle_wake_hook() {
+        let t = IDLE_WAKE_TICKS.fetch_add(1, Ordering::AcqRel) + 1;
+        if t == 5 {
+            arch::set_systick_hook(None);
+            arch::pend_irq0();
+        }
     }
-}
 
-fn systick_idle_wake_hook() {
-    let t = IDLE_WAKE_TICKS.fetch_add(1, Ordering::AcqRel) + 1;
-    if t == 5 {
-        arch::set_systick_hook(None);
+    extern "C" fn supervisor_task(_arg: usize) -> ! {
+        let (sup, high, low, rr0, rr1, rr2, peer_a, peer_b, _preemptor) = ids();
+
+        // Test 2: High-priority preemption on resume
+        log_clear();
+        log_push(b'1');
+        sched::resume(high);
+        log_push(b'3');
+        assert!(log_matches(b"1H3"), "Test 2 failed");
+        println!("Test 2 (high prio preempt on resume): PASS");
+
+        // Test 3: Low-priority task makes no progress while higher one is ready
+        arch::init_systick(1199);
+        let before = LOW_COUNTER.load(Ordering::Relaxed);
+        for _ in 0..20_000 {
+            core::hint::spin_loop();
+        }
+        let after = LOW_COUNTER.load(Ordering::Relaxed);
+        assert_eq!(before, after, "Test 3 failed");
+        println!("Test 3 (low prio starved while high ready): PASS");
+
+        // Test 4: Three equal-priority tasks get equal time slices (within 1 slice)
+        RR_DONE.store(0, Ordering::Release);
+        sched::resume(rr0);
+        sched::resume(rr1);
+        sched::resume(rr2);
+        sched::set_priority(sup, 15);
+        let s0 = sched::task_switches(rr0);
+        let s1 = sched::task_switches(rr1);
+        let s2 = sched::task_switches(rr2);
+        sched::suspend(rr0);
+        sched::suspend(rr1);
+        sched::suspend(rr2);
+        let max_s = s0.max(s1).max(s2);
+        let min_s = s0.min(s1).min(s2);
+        println!("Test 4 (RR slices): rr0={}, rr1={}, rr2={}", s0, s1, s2);
+        assert!(max_s - min_s <= 1, "Test 4 failed");
+        println!("Test 4 (equal-prio RR within 1 slice): PASS");
+
+        // Test 5: Preempted task resumes before its equal-priority peers
+        arch::stop_systick();
+        log_clear();
+        sched::resume(peer_a);
+        sched::resume(peer_b);
+        sched::set_priority(sup, 15);
+        assert!(log_matches(b"1P2B"), "Test 5 failed: preempted task did not resume before peer");
+        println!("Test 5 (preempted task stays at front): PASS");
+
+        // Test 5b: Slice expires just as peer_a suspends -> yield_or_slice_expired
+        // is cleared on switch so peer_b still keeps its place & slice when preempted!
+        log_clear();
+        EXPIRE_SUSPEND_MODE.store(1, Ordering::Release);
+        sched::resume(peer_a);
+        sched::resume(peer_b);
+        sched::resume(rr0); // peer_b's equal-priority peer
+        arch::init_systick(1199);
+        sched::set_priority(sup, 15);
+        arch::stop_systick();
+        sched::suspend(rr0);
+        assert!(log_matches(b"BPb"), "Test 5b failed: slice-expire+suspend leaked flag");
+        println!("Test 5b (expire+suspend clears flag for next task): PASS");
+
+        // Test 6: Pended test IRQ resumes high task before interrupted task continues
+        arch::register_irq0(irq0_handler);
+        IRQ_TEST_MODE.store(6, Ordering::Release);
+        log_clear();
+        log_push(b'1');
         arch::pend_irq0();
-    }
-}
+        log_push(b'3');
+        assert!(log_matches(b"1H3"), "Test 6 failed");
+        println!("Test 6 (IRQ resume preempts on ISR return): PASS");
 
-extern "C" fn supervisor_task(_arg: usize) -> ! {
-    let (sup, high, low, rr0, rr1, rr2, peer_a, peer_b, _preemptor) = ids();
+        // Test 7: Self-suspend, suspend ready task, double resume, set_priority
+        sched::suspend(low);
+        assert_eq!(sched::task_state(low), TaskState::Suspended);
+        sched::resume(low);
+        assert_eq!(sched::task_state(low), TaskState::Ready);
+        sched::resume(low);
+        assert_eq!(sched::task_state(low), TaskState::Ready);
+        sched::suspend(low);
+        assert_eq!(sched::task_state(low), TaskState::Suspended);
 
-    // Test 2: High-priority preemption on resume
-    log_clear();
-    log_push(b'1');
-    sched::resume(high);
-    log_push(b'3');
-    assert!(log_matches(b"1H3"), "Test 2 failed: high task did not preempt immediately");
-    println!("Test 2 (high prio preempt on resume): PASS");
+        log_clear();
+        IRQ_TEST_MODE.store(7, Ordering::Release);
+        sched::resume(low);
+        sched::set_priority(low, 2);
+        assert!(log_matches(b"L"), "Test 7 failed");
+        sched::suspend(low);
+        println!("Test 7 (suspend/double-resume/set_priority): PASS");
 
-    // Test 3: Low-priority task makes no progress while higher one is ready
-    arch::init_systick(1199);
-    let before = LOW_COUNTER.load(Ordering::Relaxed);
-    for _ in 0..20_000 {
-        core::hint::spin_loop();
-    }
-    let after = LOW_COUNTER.load(Ordering::Relaxed);
-    assert_eq!(before, after, "Test 3 failed: low task ran while higher task was ready");
-    println!("Test 3 (low prio starved while high ready): PASS");
+        // Test 8: Everything suspended -> idle runs -> interrupt wakes supervisor
+        IRQ_TEST_MODE.store(8, Ordering::Release);
+        let idle_before = sched::idle_iterations();
+        IDLE_WAKE_TICKS.store(0, Ordering::Release);
+        arch::set_systick_hook(Some(systick_idle_wake_hook));
+        arch::init_systick(1199);
+        sched::suspend(sup);
+        let idle_after = sched::idle_iterations();
+        arch::stop_systick();
+        println!(
+            "Test 8 (idle iterations {} -> {}, woken by IRQ0): PASS",
+            idle_before, idle_after
+        );
+        assert!(idle_after > idle_before, "Test 8 failed");
 
-    // Test 4: Three equal-priority tasks get equal time slices (within 1 slice)
-    RR_DONE.store(0, Ordering::Release);
-    sched::resume(rr0);
-    sched::resume(rr1);
-    sched::resume(rr2);
-    sched::set_priority(sup, 15);
-    let s0 = sched::task_switches(rr0);
-    let s1 = sched::task_switches(rr1);
-    let s2 = sched::task_switches(rr2);
-    sched::suspend(rr0);
-    sched::suspend(rr1);
-    sched::suspend(rr2);
-    let max_s = s0.max(s1).max(s2);
-    let min_s = s0.min(s1).min(s2);
-    println!("Test 4 (RR slices): rr0={}, rr1={}, rr2={}", s0, s1, s2);
-    assert!(max_s - min_s <= 1, "Test 4 failed: unequal RR slices");
-    println!("Test 4 (equal-prio RR within 1 slice): PASS");
-
-    // Test 5: Preempted task resumes before its equal-priority peers
-    arch::stop_systick();
-    log_clear();
-    sched::resume(peer_a);
-    sched::resume(peer_b);
-    sched::set_priority(sup, 15);
-    assert!(
-        log_matches(b"1P2B"),
-        "Test 5 failed: preempted task did not resume before peer"
-    );
-    println!("Test 5 (preempted task stays at front): PASS");
-
-    // Test 6: Pended test IRQ resumes high task before interrupted task continues
-    arch::register_irq0(irq0_handler);
-    IRQ_TEST_MODE.store(6, Ordering::Release);
-    log_clear();
-    log_push(b'1');
-    arch::pend_irq0();
-    log_push(b'3');
-    assert!(
-        log_matches(b"1H3"),
-        "Test 6 failed: ISR-resumed high task did not preempt on ISR return"
-    );
-    println!("Test 6 (IRQ resume preempts on ISR return): PASS");
-
-    // Test 7: Self-suspend, suspend ready task, double resume, set_priority ready & running
-    sched::suspend(low);
-    assert_eq!(sched::task_state(low), TaskState::Suspended);
-    sched::resume(low); // now Ready at prio 20
-    assert_eq!(sched::task_state(low), TaskState::Ready);
-    sched::resume(low); // double resume: safe no-op
-    assert_eq!(sched::task_state(low), TaskState::Ready);
-    sched::suspend(low); // suspend ready task
-    assert_eq!(sched::task_state(low), TaskState::Suspended);
-
-    // Changing priority of ready task (low -> prio 2) preempts supervisor (prio 5)
-    log_clear();
-    IRQ_TEST_MODE.store(7, Ordering::Release);
-    sched::resume(low);
-    sched::set_priority(low, 2);
-    assert!(log_matches(b"L"), "Test 7 failed: set_priority on ready task did not preempt");
-    sched::suspend(low);
-    println!("Test 7 (suspend/double-resume/set_priority): PASS");
-
-    // Test 8: Everything suspended -> idle runs -> interrupt wakes supervisor
-    IRQ_TEST_MODE.store(8, Ordering::Release);
-    let idle_before = sched::idle_iterations();
-    IDLE_WAKE_TICKS.store(0, Ordering::Release);
-    arch::set_systick_hook(Some(systick_idle_wake_hook));
-    arch::init_systick(1199);
-    sched::suspend(sup);
-    let idle_after = sched::idle_iterations();
-    arch::stop_systick();
-    println!("Test 8 (idle iterations {} -> {}, woken by IRQ0): PASS", idle_before, idle_after);
-    assert!(idle_after > idle_before, "Test 8 failed: idle did not run");
-
-    println!("Stage 3 (32-level priority scheduler): PASS");
-    arch::exit_qemu(true);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn ferros_main() -> ! {
-    arch::init_uart();
-
-    println!("========================================");
-    println!("ferros v0.1.0 (Cortex-M3 / lm3s6965evb)");
-
-    let (data_val, bss_val) = crit::with_crit(|cs| {
-        // SAFETY: Single-threaded boot inside a critical section.
-        unsafe {
-            let d = (INIT_DATA_CHECK.get_mut(cs) as *const u32).read_volatile();
-            let b = (ZERO_BSS_CHECK.get_mut(cs) as *const u32).read_volatile();
-            (d, b)
-        }
-    });
-    if data_val != 0xCAFE_BABE || bss_val != 0 {
-        println!("FAIL: .data/.bss initialization failed!");
-        arch::exit_qemu(false);
+        println!("Stage 3 (32-level priority scheduler): PASS");
+        arch::exit_qemu(true);
     }
 
-    #[cfg(feature = "test-hardfault")]
-    {
-        println!("Triggering deliberate undefined instruction fault...");
-        // SAFETY: Intentional `udf #0` to verify HardFault dump.
-        unsafe {
-            core::arch::asm!("udf #0", options(noreturn));
-        }
-    }
-
-    #[cfg(feature = "test-panic")]
-    {
-        panic!("deliberate test-panic");
-    }
-
-    #[cfg(not(any(feature = "test-hardfault", feature = "test-panic")))]
-    {
+    pub fn run() -> ! {
         let sup = sched::create_task(STACK_SUP.take(), supervisor_task, 0, 5);
         let high = sched::create_suspended(STACK_HIGH.take(), high_task, 0, 1);
         let low = sched::create_task(STACK_LOW.take(), low_task, 0, 20);
@@ -350,6 +618,70 @@ pub extern "C" fn ferros_main() -> ! {
         });
 
         sched::start();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ferros_main() -> ! {
+    arch::init_uart();
+
+    println!("========================================");
+    println!("ferros v0.1.0 (Cortex-M3 / lm3s6965evb)");
+
+    let (data_val, bss_val) = crit::with_crit(|cs| {
+        // SAFETY: Single-threaded boot inside a critical section.
+        unsafe {
+            let d = (INIT_DATA_CHECK.get_mut(cs) as *const u32).read_volatile();
+            let b = (ZERO_BSS_CHECK.get_mut(cs) as *const u32).read_volatile();
+            (d, b)
+        }
+    });
+    println!(".data check = {:#010x} (expected 0xcafebabe)", data_val);
+    println!(".bss  check = {:#010x} (expected 0x00000000)", bss_val);
+    if data_val != 0xCAFE_BABE || bss_val != 0 {
+        println!("FAIL: .data/.bss initialization failed!");
+        arch::exit_qemu(false);
+    }
+
+    #[cfg(feature = "test-hardfault")]
+    {
+        println!("Triggering deliberate undefined instruction fault...");
+        // SAFETY: Intentional `udf #0` to verify HardFault dump.
+        unsafe {
+            core::arch::asm!("udf #0", options(noreturn));
+        }
+    }
+
+    #[cfg(feature = "test-panic")]
+    {
+        panic!("deliberate test-panic");
+    }
+
+    #[cfg(feature = "test-stage1")]
+    {
+        println!(
+            "config: {} priorities, {} max tasks, {} Hz tick",
+            config::MAX_PRIORITIES,
+            config::MAX_TASKS,
+            config::TICK_RATE_HZ
+        );
+        println!("Stage 1 (boot + UART + print + panic + fault dump): PASS");
+        arch::exit_qemu(true);
+    }
+
+    #[cfg(feature = "test-stage2")]
+    {
+        stage2_tests::run();
+    }
+
+    #[cfg(not(any(
+        feature = "test-stage1",
+        feature = "test-stage2",
+        feature = "test-hardfault",
+        feature = "test-panic"
+    )))]
+    {
+        stage3_tests::run();
     }
 }
 

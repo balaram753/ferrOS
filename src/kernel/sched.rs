@@ -428,6 +428,14 @@ pub fn on_systick() {
     });
 }
 
+/// Return task's remaining time slice ticks.
+pub fn task_slice_remaining(id: usize) -> u32 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).tasks[id].slice_remaining }
+    })
+}
+
 /// Return current running task ID.
 pub fn current_task() -> usize {
     crit::with_crit(|cs| {
