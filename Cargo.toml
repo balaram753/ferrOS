@@ -1,0 +1,25 @@
+[package]
+name = "ferros"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+test-hardfault = []
+
+[lib]
+name = "ferros"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ferros"
+path = "src/main.rs"
+
+[profile.dev]
+opt-level = 1
+debug = true
+
+[profile.release]
+opt-level = "s"
+debug = true
+lto = true

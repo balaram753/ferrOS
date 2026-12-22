@@ -1,0 +1,268 @@
+//! Cortex-M3 vector table, Reset_Handler, and fault handlers.
+
+use core::arch::naked_asm;
+
+use crate::arch::exit_qemu;
+use crate::println;
+
+/// Vector entry for Reset (vector 1).
+#[unsafe(link_section = ".vector_table.reset")]
+#[unsafe(no_mangle)]
+pub static RESET_VECTOR: unsafe extern "C" fn() -> ! = Reset_Handler;
+
+/// Core Cortex-M3 exception vectors (vectors 2..=15).
+#[unsafe(link_section = ".vector_table.exceptions")]
+#[unsafe(no_mangle)]
+pub static EXCEPTIONS: [Option<unsafe extern "C" fn()>; 14] = [
+    Some(NMI_Handler),        // 2: NMI
+    Some(HardFault_Handler),  // 3: HardFault
+    Some(MemManage_Handler),  // 4: MemManage
+    Some(BusFault_Handler),   // 5: BusFault
+    Some(UsageFault_Handler), // 6: UsageFault
+    None,                     // 7: Reserved
+    None,                     // 8: Reserved
+    None,                     // 9: Reserved
+    None,                     // 10: Reserved
+    Some(SVCall_Handler),     // 11: SVCall
+    Some(DebugMon_Handler),   // 12: DebugMon
+    None,                     // 13: Reserved
+    Some(PendSV_Handler),     // 14: PendSV
+    Some(SysTick_Handler),    // 15: SysTick
+];
+
+/// External device interrupts (vectors 16..63).
+#[unsafe(link_section = ".vector_table.interrupts")]
+#[unsafe(no_mangle)]
+pub static INTERRUPTS: [unsafe extern "C" fn(); 48] = [Default_Handler; 48];
+
+unsafe extern "C" {
+    static mut _sdata: u32;
+    static mut _edata: u32;
+    static _sidata: u32;
+    static mut _sbss: u32;
+    static mut _ebss: u32;
+}
+
+/// System Handler Control and State Register (`SCB.SHCSR`).
+#[allow(dead_code)]
+const SCB_SHCSR: *mut u32 = 0xE000_ED24 as *mut u32;
+/// Configurable Fault Status Register (`SCB.CFSR`).
+const SCB_CFSR: *const u32 = 0xE000_ED28 as *const u32;
+/// HardFault Status Register (`SCB.HFSR`).
+const SCB_HFSR: *const u32 = 0xE000_ED2C as *const u32;
+/// MemManage Fault Address Register (`SCB.MMFAR`).
+const SCB_MMFAR: *const u32 = 0xE000_ED34 as *const u32;
+/// BusFault Address Register (`SCB.BFAR`).
+const SCB_BFAR: *const u32 = 0xE000_ED38 as *const u32;
+
+/// Reset entry point: initializes `.data` and `.bss` and jumps to `ferros_main`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Reset_Handler() -> ! {
+    // SAFETY: Linker symbols `_sidata`, `_sdata`, `_edata`, `_sbss`, `_ebss`
+    // are 4-byte aligned and define non-overlapping Flash/RAM regions.
+    // Single-core boot before any other Rust code runs.
+    unsafe {
+        let mut src = &raw const _sidata;
+        let mut dst = &raw mut _sdata;
+        let edata = &raw mut _edata;
+        while dst < edata {
+            dst.write_volatile(src.read_volatile());
+            src = src.add(1);
+            dst = dst.add(1);
+        }
+
+        let mut bss = &raw mut _sbss;
+        let ebss = &raw mut _ebss;
+        while bss < ebss {
+            bss.write_volatile(0);
+            bss = bss.add(1);
+        }
+    }
+
+    unsafe extern "C" {
+        fn ferros_main() -> !;
+    }
+    // SAFETY: `.data` and `.bss` are initialized; `ferros_main` is defined in
+    // the binary crate.
+    unsafe { ferros_main() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NMI_Handler() {
+    println!("\n[NMI] Non-Maskable Interrupt");
+    exit_qemu(false);
+}
+
+/// HardFault trampoline: selects the active stack pointer (MSP or PSP) from
+/// `EXC_RETURN` bit 2 and passes it with `LR` to `hardfault_dump`.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn HardFault_Handler() {
+    naked_asm!(
+        "tst lr, #4",
+        "ite eq",
+        "mrseq r0, msp",
+        "mrsne r0, psp",
+        "mov r1, lr",
+        "b {dump}",
+        dump = sym hardfault_dump,
+    );
+}
+
+/// MemManage trampoline: uses the same fault dumper so MPU stack overflows
+/// report CFSR/MMFAR cleanly.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn MemManage_Handler() {
+    naked_asm!(
+        "tst lr, #4",
+        "ite eq",
+        "mrseq r0, msp",
+        "mrsne r0, psp",
+        "mov r1, lr",
+        "b {dump}",
+        dump = sym hardfault_dump,
+    );
+}
+
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn BusFault_Handler() {
+    naked_asm!(
+        "tst lr, #4",
+        "ite eq",
+        "mrseq r0, msp",
+        "mrsne r0, psp",
+        "mov r1, lr",
+        "b {dump}",
+        dump = sym hardfault_dump,
+    );
+}
+
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn UsageFault_Handler() {
+    naked_asm!(
+        "tst lr, #4",
+        "ite eq",
+        "mrseq r0, msp",
+        "mrsne r0, psp",
+        "mov r1, lr",
+        "b {dump}",
+        dump = sym hardfault_dump,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SVCall_Handler() {
+    println!("\n[SVCall] Unhandled SVC");
+    exit_qemu(false);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn DebugMon_Handler() {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PendSV_Handler() {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SysTick_Handler() {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Default_Handler() {
+    println!("\n[IRQ] Unhandled interrupt");
+    exit_qemu(false);
+}
+
+/// Decode SCB fault status registers and dump the hardware-stacked frame.
+///
+/// Checks `CFSR.MMFSR.MSTKERR` before dereferencing `frame`, because a stack
+/// overflow into the MPU guard prevents hardware from pushing a valid frame.
+extern "C" fn hardfault_dump(frame: *const u32, exc_return: u32) -> ! {
+    // SAFETY: `SCB_CFSR`, `SCB_HFSR`, `SCB_MMFAR`, `SCB_BFAR` are standard
+    // Cortex-M3 System Control Block registers.
+    let (cfsr, hfsr, mmfar, bfar) = unsafe {
+        (
+            SCB_CFSR.read_volatile(),
+            SCB_HFSR.read_volatile(),
+            SCB_MMFAR.read_volatile(),
+            SCB_BFAR.read_volatile(),
+        )
+    };
+
+    let mmfsr = (cfsr & 0xFF) as u8;
+    let bfsr = ((cfsr >> 8) & 0xFF) as u8;
+    let ufsr = ((cfsr >> 16) & 0xFFFF) as u16;
+
+    println!("\n================ FAULT DUMP ================");
+    println!("EXC_RETURN: {:#010x}  SP: {:#010x}", exc_return, frame as u32);
+    println!(
+        "CFSR: {:#010x} (MMFSR={:#04x} BFSR={:#04x} UFSR={:#06x})",
+        cfsr, mmfsr, bfsr, ufsr
+    );
+    println!("HFSR: {:#010x}", hfsr);
+
+    if (hfsr & (1 << 30)) != 0 {
+        println!("  -> FORCED: configurable fault escalated to HardFault");
+    }
+    if (mmfsr & (1 << 0)) != 0 {
+        println!("  -> IACCVIOL: instruction access violation");
+    }
+    if (mmfsr & (1 << 1)) != 0 {
+        println!("  -> DACCVIOL: data access violation (MPU guard / invalid addr)");
+    }
+    if (mmfsr & (1 << 3)) != 0 {
+        println!("  -> MUNSTKERR: MemManage fault on unstacking");
+    }
+    if (mmfsr & (1 << 4)) != 0 {
+        println!("  -> MSTKERR: MemManage fault on stacking (likely stack overflow)");
+    }
+    if (mmfsr & (1 << 7)) != 0 {
+        println!("  -> MMFAR (valid): {:#010x}", mmfar);
+    }
+    if (bfsr & (1 << 7)) != 0 {
+        println!("  -> BFAR  (valid): {:#010x}", bfar);
+    }
+    if (ufsr & (1 << 0)) != 0 {
+        println!("  -> UNDEFINSTR: undefined instruction");
+    }
+    if (ufsr & (1 << 8)) != 0 {
+        println!("  -> UNALIGNED: unaligned memory access");
+    }
+    if (ufsr & (1 << 9)) != 0 {
+        println!("  -> DIVBYZERO: divide by zero");
+    }
+
+    // Only read the stacked frame if hardware stacking succeeded (MSTKERR == 0
+    // and STKERR == 0) and SP is within LM3S6965 SRAM.
+    let stacking_failed = (mmfsr & (1 << 4)) != 0 || (bfsr & (1 << 4)) != 0;
+    let sp_addr = frame as usize;
+    let sp_in_ram = sp_addr >= 0x2000_0000 && sp_addr + 32 <= 0x2001_0000;
+
+    if stacking_failed || !sp_in_ram {
+        println!("Stacked frame unavailable (stacking failed or SP outside RAM).");
+    } else {
+        // SAFETY: `MSTKERR` and `STKERR` are clear and `frame..frame+8` lies
+        // inside valid SRAM, so the Cortex-M3 exception frame is intact.
+        let (r0, r1, r2, r3, r12, lr, pc, xpsr) = unsafe {
+            (
+                frame.add(0).read_volatile(),
+                frame.add(1).read_volatile(),
+                frame.add(2).read_volatile(),
+                frame.add(3).read_volatile(),
+                frame.add(4).read_volatile(),
+                frame.add(5).read_volatile(),
+                frame.add(6).read_volatile(),
+                frame.add(7).read_volatile(),
+            )
+        };
+        println!("Stacked registers:");
+        println!("  r0  = {:#010x}   r1  = {:#010x}", r0, r1);
+        println!("  r2  = {:#010x}   r3  = {:#010x}", r2, r3);
+        println!("  r12 = {:#010x}   lr  = {:#010x}", r12, lr);
+        println!("  pc  = {:#010x}   xpsr= {:#010x}", pc, xpsr);
+    }
+    println!("============================================");
+
+    exit_qemu(false);
+}

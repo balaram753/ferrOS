@@ -1,0 +1,8 @@
+[build]
+target = "thumbv7m-none-eabi"
+
+[target.thumbv7m-none-eabi]
+runner = "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-qemu.ps1"
+rustflags = [
+    "-C", "link-arg=-Tlink.ld",
+]
