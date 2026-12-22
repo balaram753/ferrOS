@@ -8,14 +8,23 @@ use crate::config;
 use crate::kernel::bitmap::ReadyLists;
 use crate::kernel::crit::{self, SyncCell};
 use crate::kernel::task::{STACK_CANARY, STACK_WATERMARK, StaticStack, TaskStack};
+use crate::kernel::time::{self, DelayList, MAX_DELAY_TICKS};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TaskState {
     Dormant,
     Ready,
     Running,
+    Blocked,
     Suspended,
     Terminated,
+}
+
+/// Reason a blocked task was woken.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum WakeReason {
+    Signaled,
+    Timeout,
 }
 
 #[derive(Copy, Clone)]
@@ -25,6 +34,7 @@ struct Tcb {
     prio: u8,
     slice_remaining: u32,
     is_idle: bool,
+    wake_reason: Option<WakeReason>,
     stack_top: usize,
     canary_addr: usize,
     switch_count: u32,
@@ -38,6 +48,7 @@ impl Tcb {
             prio: (config::MAX_PRIORITIES - 1) as u8,
             slice_remaining: config::TIME_SLICE_TICKS,
             is_idle: false,
+            wake_reason: None,
             stack_top: 0,
             canary_addr: 0,
             switch_count: 0,
@@ -48,6 +59,8 @@ impl Tcb {
 struct Scheduler {
     tasks: [Tcb; config::MAX_TASKS],
     ready: ReadyLists<{ config::MAX_TASKS }, { config::MAX_PRIORITIES }>,
+    delay: DelayList<{ config::MAX_TASKS }>,
+    tick_count: u32,
     count: usize,
     current: usize,
     idle_id: usize,
@@ -61,6 +74,8 @@ impl Scheduler {
         Self {
             tasks: [Tcb::empty(); config::MAX_TASKS],
             ready: ReadyLists::new(),
+            delay: DelayList::new(),
+            tick_count: 0,
             count: 0,
             current: 0,
             idle_id: usize::MAX,
@@ -87,6 +102,10 @@ pub fn idle_iterations() -> u32 {
 }
 
 extern "C" fn idle_task(_arg: usize) -> ! {
+    #[cfg(feature = "test-sleep-idle")]
+    {
+        sleep(1);
+    }
     loop {
         IDLE_ITERATIONS.fetch_add(1, Ordering::Relaxed);
         arch::wfi();
@@ -157,6 +176,7 @@ fn create_task_internal<const N: usize>(
             prio,
             slice_remaining: config::TIME_SLICE_TICKS,
             is_idle,
+            wake_reason: None,
             stack_top: top,
             canary_addr,
             switch_count: 0,
@@ -221,6 +241,8 @@ pub extern "C" fn task_exit_handler() -> ! {
         let s = unsafe { SCHED.get_mut(cs) };
         let cur = s.current;
         assert!(!s.tasks[cur].is_idle, "idle task cannot exit");
+        s.ready.remove(cur as u8);
+        s.delay.remove(cur as u8);
         s.tasks[cur].state = TaskState::Terminated;
         s.exited_count += 1;
         arch::pend_context_switch();
@@ -248,6 +270,7 @@ pub fn yield_now() {
 }
 
 /// Suspend task `id`. Panics if `id` is the idle task.
+/// Suspending a sleeping/blocked task keeps its deadline in the delay list.
 pub fn suspend(id: usize) {
     let need_barrier = crit::with_crit(|cs| {
         // SAFETY: Protected by `CritSec`.
@@ -257,6 +280,13 @@ pub fn suspend(id: usize) {
         match s.tasks[id].state {
             TaskState::Ready => {
                 s.ready.remove(id as u8);
+                s.tasks[id].state = TaskState::Suspended;
+                false
+            }
+            TaskState::Blocked => {
+                // Keep in delay list; if deadline passes while suspended,
+                // `on_systick` sets `wake_reason = Some(Timeout)` and `resume`
+                // will make it Ready.
                 s.tasks[id].state = TaskState::Suspended;
                 false
             }
@@ -281,6 +311,13 @@ fn resume_inner(id: usize) -> bool {
         if s.tasks[id].state != TaskState::Suspended {
             return false;
         }
+        // If the task was suspended while sleeping and its deadline has NOT
+        // passed yet, return it to `Blocked` to finish sleeping.
+        if s.delay.contains(id as u8) && s.tasks[id].wake_reason.is_none() {
+            s.tasks[id].state = TaskState::Blocked;
+            return false;
+        }
+
         let prio = s.tasks[id].prio;
         s.tasks[id].state = TaskState::Ready;
         s.tasks[id].slice_remaining = config::TIME_SLICE_TICKS;
@@ -403,7 +440,137 @@ pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
     })
 }
 
-/// Called from `SysTick_Handler` every tick to enforce round-robin time slicing.
+/// Wake a blocked task with `reason`. Returns `true` if preemption is needed.
+///
+/// Atomic inside `CritSec`: if `wake_reason` is already set, another wake won
+/// the race and this call is a no-op.
+fn wake_task_locked(s: &mut Scheduler, id: usize, reason: WakeReason) -> bool {
+    if s.tasks[id].wake_reason.is_some() {
+        return false;
+    }
+    s.tasks[id].wake_reason = Some(reason);
+    s.delay.remove(id as u8);
+
+    if s.tasks[id].state == TaskState::Blocked {
+        let prio = s.tasks[id].prio;
+        s.tasks[id].state = TaskState::Ready;
+        s.tasks[id].slice_remaining = config::TIME_SLICE_TICKS;
+        s.ready.push_back(id as u8, prio);
+        if is_started() && prio < s.tasks[s.current].prio {
+            arch::pend_context_switch();
+            return true;
+        }
+    }
+    false
+}
+
+/// Block the currently running task with an optional wake deadline.
+///
+/// Panics if called from an ISR, inside a critical section, or from the idle task.
+pub fn block_current(deadline: Option<u32>) -> WakeReason {
+    assert!(!arch::in_isr(), "cannot block/sleep inside an ISR");
+    assert!(
+        !arch::is_primask_set(),
+        "cannot block/sleep inside a critical section"
+    );
+
+    let cur = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let cur = s.current;
+        assert!(!s.tasks[cur].is_idle, "idle task cannot block/sleep");
+        s.tasks[cur].state = TaskState::Blocked;
+        s.tasks[cur].wake_reason = None;
+        if let Some(dl) = deadline {
+            s.delay.insert(cur as u8, dl);
+        }
+        arch::pend_context_switch();
+        cur
+    });
+
+    sync_barrier();
+
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs) }.tasks[cur]
+            .wake_reason
+            .take()
+            .expect("task woken without WakeReason")
+    })
+}
+
+/// Sleep for at least `ticks` full ticks.
+///
+/// `sleep(0)` yields to equal-priority ready tasks without blocking.
+/// Panics if `ticks > 2^31 - 1`, or if called from an ISR, critical section, or idle task.
+pub fn sleep(ticks: u32) {
+    assert!(
+        ticks <= MAX_DELAY_TICKS,
+        "sleep duration exceeds MAX_DELAY_TICKS (2^31 - 1)"
+    );
+    if ticks == 0 {
+        assert!(!arch::in_isr(), "cannot sleep inside an ISR");
+        assert!(
+            !arch::is_primask_set(),
+            "cannot sleep inside a critical section"
+        );
+        yield_now();
+        return;
+    }
+
+    // Add 1 (capped at MAX_DELAY_TICKS) so we always wait at least `ticks` full
+    // tick intervals even if called just before a SysTick edge.
+    let wait = ticks.saturating_add(1).min(MAX_DELAY_TICKS);
+    let now = tick_count();
+    let deadline = now.wrapping_add(wait);
+    let _ = block_current(Some(deadline));
+}
+
+/// Sleep until `last_wake + period` for drift-free periodic execution.
+///
+/// Returns `true` if woken on time, or `false` if the deadline was already
+/// missed (in which case it does not block and advances `*last_wake` to `now`).
+pub fn sleep_until(last_wake: &mut u32, period: u32) -> bool {
+    assert!(
+        period > 0 && period <= MAX_DELAY_TICKS,
+        "period must be in 1..=MAX_DELAY_TICKS"
+    );
+    assert!(!arch::in_isr(), "cannot sleep_until inside an ISR");
+    assert!(
+        !arch::is_primask_set(),
+        "cannot sleep_until inside a critical section"
+    );
+
+    let next_wake = last_wake.wrapping_add(period);
+    let now = tick_count();
+    if time::tick_le(next_wake, now) {
+        *last_wake = now;
+        return false;
+    }
+
+    let _ = block_current(Some(next_wake));
+    *last_wake = next_wake;
+    true
+}
+
+/// Return the current 32-bit system tick counter.
+pub fn tick_count() -> u32 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).tick_count }
+    })
+}
+
+/// Set the system tick counter (for wraparound testing).
+pub fn set_tick_count(val: u32) {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).tick_count = val };
+    });
+}
+
+/// Called from `SysTick_Handler` every tick to wake due sleepers and enforce
+/// round-robin time slicing.
 pub fn on_systick() {
     if !is_started() {
         return;
@@ -411,6 +578,18 @@ pub fn on_systick() {
     crit::with_crit(|cs| {
         // SAFETY: Protected by `CritSec`.
         let s = unsafe { SCHED.get_mut(cs) };
+        s.tick_count = s.tick_count.wrapping_add(1);
+        let now = s.tick_count;
+
+        while let Some(id) = s.delay.pop_due(now) {
+            let idx = id as usize;
+            if s.tasks[idx].state == TaskState::Suspended {
+                s.tasks[idx].wake_reason = Some(WakeReason::Timeout);
+            } else {
+                wake_task_locked(s, idx, WakeReason::Timeout);
+            }
+        }
+
         let cur = s.current;
         if s.tasks[cur].slice_remaining > 0 {
             s.tasks[cur].slice_remaining -= 1;

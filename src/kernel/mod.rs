@@ -5,3 +5,4 @@ pub mod crit;
 pub mod print;
 pub mod sched;
 pub mod task;
+pub mod time;

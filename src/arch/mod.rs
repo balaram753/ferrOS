@@ -124,6 +124,18 @@ pub fn is_primask_set() -> bool {
     }
 }
 
+/// Return true if currently executing inside an exception/ISR (`IPSR != 0`).
+pub fn in_isr() -> bool {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::in_isr()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        false
+    }
+}
+
 /// Initialize the hardware tick timer with the given reload value.
 pub fn init_systick(reload: u32) {
     #[cfg(target_arch = "arm")]

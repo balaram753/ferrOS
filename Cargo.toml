@@ -7,9 +7,13 @@ edition = "2024"
 default = []
 test-stage1 = []
 test-stage2 = []
+test-stage3 = []
 test-hardfault = []
 test-panic = []
 test-bss-poison = []
+test-sleep-isr = []
+test-sleep-crit = []
+test-sleep-idle = []
 
 [lib]
 name = "ferros"

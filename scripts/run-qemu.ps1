@@ -9,5 +9,5 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslElf)) {
     exit 1
 }
 
-wsl -e timeout 10s qemu-system-arm -M lm3s6965evb -cpu cortex-m3 -nographic -semihosting-config enable=on,target=native -icount shift=5 -kernel $wslElf
+wsl -e timeout 10s qemu-system-arm -M lm3s6965evb -cpu cortex-m3 -nographic -semihosting-config enable=on,target=native -icount shift=5,sleep=off -kernel $wslElf
 exit $LASTEXITCODE

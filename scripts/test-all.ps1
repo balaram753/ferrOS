@@ -76,7 +76,7 @@ Invoke-FerrosCase -Name "stage2" -CargoArgs @("--features", "test-stage2") -Expe
     "Stage 2 (context switch + round-robin): PASS"
 )
 
-Invoke-FerrosCase -Name "stage3" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
+Invoke-FerrosCase -Name "stage3" -CargoArgs @("--features", "test-stage3") -ExpectedExit 0 -RequiredPatterns @(
     "Test 2 (high prio preempt on resume): PASS",
     "Test 3 (low prio starved while high ready): PASS",
     "Test 4 (equal-prio RR within 1 slice): PASS",
@@ -86,6 +86,34 @@ Invoke-FerrosCase -Name "stage3" -CargoArgs @() -ExpectedExit 0 -RequiredPattern
     "Test 7 (suspend/double-resume/set_priority): PASS",
     "Test 8 (idle iterations",
     "Stage 3 (32-level priority scheduler): PASS"
+)
+
+Invoke-FerrosCase -Name "stage4" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
+    "SysTick: cpu_clock=12000000 Hz, tick_rate=1000 Hz, reload=11999",
+    "Test 2 (sleep(n) never short): PASS",
+    "Test 3a (sleep_until 1000 periods exact:",
+    "Test 3b (plain sleep drifts:",
+    "Test 4 (sleep & sleep_until across u32::MAX wrap): PASS",
+    "Test 5 (same-tick wake in priority order [3, 7, 12]): PASS",
+    "Test 6 (high slept -> low ran",
+    "Test 7 (missed deadline reported without blocking): PASS",
+    "Test 8 (suspend/resume before & after sleep deadline): PASS",
+    "Stage 4 (time, delay list, sleep/sleep_until): PASS"
+)
+
+Invoke-FerrosCase -Name "stage4-sleep-isr-panic" -CargoArgs @("--features", "test-sleep-isr") -ExpectedExit 1 -RequiredPatterns @(
+    "[KERNEL PANIC]",
+    "cannot block/sleep inside an ISR"
+)
+
+Invoke-FerrosCase -Name "stage4-sleep-crit-panic" -CargoArgs @("--features", "test-sleep-crit") -ExpectedExit 1 -RequiredPatterns @(
+    "[KERNEL PANIC]",
+    "cannot block/sleep inside a critical section"
+)
+
+Invoke-FerrosCase -Name "stage4-sleep-idle-panic" -CargoArgs @("--features", "test-sleep-idle") -ExpectedExit 1 -RequiredPatterns @(
+    "[KERNEL PANIC]",
+    "idle task cannot block/sleep"
 )
 
 Write-Host "ALL TESTS PASSED"

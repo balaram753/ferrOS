@@ -231,7 +231,17 @@ pub unsafe extern "C" fn SysTick_Handler() {
     crate::kernel::sched::on_systick();
 }
 
-/// Default `ticks` reload for `config::TICK_RATE_HZ` assuming 12 MHz LM3S6965 clock.
+/// Return true if currently executing inside an exception/ISR (`IPSR != 0`).
+pub fn in_isr() -> bool {
+    let ipsr: u32;
+    // SAFETY: Reading `IPSR` has no side effects.
+    unsafe {
+        core::arch::asm!("mrs {0}, ipsr", out(reg) ipsr, options(nomem, nostack));
+    }
+    ipsr != 0
+}
+
+/// Default `ticks` reload for `config::TICK_RATE_HZ` assuming `config::CPU_CLOCK_HZ`.
 pub const fn default_systick_reload() -> u32 {
-    (12_000_000 / config::TICK_RATE_HZ) - 1
+    (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) - 1
 }

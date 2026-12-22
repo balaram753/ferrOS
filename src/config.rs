@@ -9,6 +9,9 @@ pub const MAX_TASKS: usize = 16;
 /// Default task stack size in bytes (must be a multiple of 32 for MPU alignment).
 pub const DEFAULT_STACK_SIZE: usize = 1024;
 
+/// Assumed CPU core clock frequency in Hz for `lm3s6965evb` (12 MHz).
+pub const CPU_CLOCK_HZ: u32 = 12_000_000;
+
 /// System tick frequency in Hz (1 kHz = 1 ms per tick).
 pub const TICK_RATE_HZ: u32 = 1000;
 
