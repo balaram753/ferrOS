@@ -183,6 +183,7 @@ Cortex-M3 on `lm3s6965evb` implements **3 priority bits** (values `0x00`, `0x20`
      - **Priority change while blocked**: If a blocked task's base or inherited priority changes, it is repositioned in its current wait queue to maintain priority order.
      - **Out-of-order release**: Mutexes may be released in any order; on `unlock()`, the owner's effective priority is recalculated from its `base_priority` and the highest-priority waiter across all remaining mutexes it still holds.
      - **Exit / Suspend while holding a mutex**: Exiting a task while it still holds a mutex is a bug (panics in `task_exit()`). Suspending a task while it holds a mutex is permitted; it retains ownership and priority inheritance continues to update its effective priority so it runs at the boosted priority once resumed.
+   - **Suspended while blocked**: If a task is `Suspended` while waiting on a `WaitQueue` or `DelayList`, it remains in those lists. If it is signaled or times out while suspended, `wake_task_locked` removes it from both lists and records its `WakeReason`, leaving it `Suspended`; when `resume()` is later called, the task transitions directly to `Ready`.
 
 4. **Rust Type Safety & Context Guards**:
    - `Mutex<T>` and `Queue<T, N>` require `T: Send` (data crosses task boundaries); `MutexGuard<'a, T>` is `!Send` (must be unlocked by the locking task).

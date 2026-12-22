@@ -88,7 +88,7 @@ Invoke-FerrosCase -Name "stage3" -CargoArgs @("--features", "test-stage3") -Expe
     "Stage 3 (32-level priority scheduler): PASS"
 )
 
-Invoke-FerrosCase -Name "stage4" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
+Invoke-FerrosCase -Name "stage4" -CargoArgs @("--features", "test-stage4") -ExpectedExit 0 -RequiredPatterns @(
     "SysTick: cpu_clock=12000000 Hz, tick_rate=1000 Hz, reload=11999",
     "Test 2 (sleep(n) never short): PASS",
     "Test 3a (sleep_until 1000 periods exact:",
@@ -101,19 +101,31 @@ Invoke-FerrosCase -Name "stage4" -CargoArgs @() -ExpectedExit 0 -RequiredPattern
     "Stage 4 (time, delay list, sleep/sleep_until): PASS"
 )
 
-Invoke-FerrosCase -Name "stage4-sleep-isr-panic" -CargoArgs @("--features", "test-sleep-isr") -ExpectedExit 1 -RequiredPatterns @(
+Invoke-FerrosCase -Name "stage4-sleep-isr-panic" -CargoArgs @("--features", "test-stage4,test-sleep-isr") -ExpectedExit 1 -RequiredPatterns @(
     "[KERNEL PANIC]",
     "cannot block/sleep inside an ISR"
 )
 
-Invoke-FerrosCase -Name "stage4-sleep-crit-panic" -CargoArgs @("--features", "test-sleep-crit") -ExpectedExit 1 -RequiredPatterns @(
+Invoke-FerrosCase -Name "stage4-sleep-crit-panic" -CargoArgs @("--features", "test-stage4,test-sleep-crit") -ExpectedExit 1 -RequiredPatterns @(
     "[KERNEL PANIC]",
     "cannot block/sleep inside a critical section"
 )
 
-Invoke-FerrosCase -Name "stage4-sleep-idle-panic" -CargoArgs @("--features", "test-sleep-idle") -ExpectedExit 1 -RequiredPatterns @(
+Invoke-FerrosCase -Name "stage4-sleep-idle-panic" -CargoArgs @("--features", "test-stage4,test-sleep-idle") -ExpectedExit 1 -RequiredPatterns @(
     "[KERNEL PANIC]",
     "idle task cannot block/sleep"
+)
+
+Invoke-FerrosCase -Name "stage5a" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
+    "Test 2 (waiters wake prio order + FIFO equals [B,D,A,C]): PASS",
+    "Test 3 (direct handoff prevents stealing & max bound): PASS",
+    "Test 4 (timeouts never early & removed from both lists): PASS",
+    "Test 5 (same-tick signal vs timeout race, both orders): PASS",
+    "Test 6 (3 producers, 2 consumers, 10000 items): PASS",
+    "Test 7 (queue full/empty, timeout returns item, drop): PASS",
+    "Test 8 (event flags any/all/clear & multi-wake): PASS",
+    "Test 9 (ISR give/send/set wakes high task): PASS",
+    "Stage 5A (WaitQueue, Semaphore, Queue, EventFlags): PASS"
 )
 
 Write-Host "ALL TESTS PASSED"

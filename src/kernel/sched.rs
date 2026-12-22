@@ -9,6 +9,7 @@ use crate::kernel::bitmap::ReadyLists;
 use crate::kernel::crit::{self, SyncCell};
 use crate::kernel::task::{STACK_CANARY, STACK_WATERMARK, StaticStack, TaskStack};
 use crate::kernel::time::{self, DelayList, MAX_DELAY_TICKS};
+use crate::kernel::wait::WaitQueue;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TaskState {
@@ -28,6 +29,13 @@ pub enum WakeReason {
 }
 
 #[derive(Copy, Clone)]
+struct WaitQueueRef(*mut WaitQueue<{ config::MAX_TASKS }>);
+
+// SAFETY: `WaitQueueRef` is only dereferenced inside a `CritSec` on a
+// single-core MCU while the target `WaitQueue` is alive.
+unsafe impl Send for WaitQueueRef {}
+
+#[derive(Copy, Clone)]
 struct Tcb {
     sp: u32,
     state: TaskState,
@@ -35,6 +43,7 @@ struct Tcb {
     slice_remaining: u32,
     is_idle: bool,
     wake_reason: Option<WakeReason>,
+    waiting_on: Option<WaitQueueRef>,
     stack_top: usize,
     canary_addr: usize,
     switch_count: u32,
@@ -49,6 +58,7 @@ impl Tcb {
             slice_remaining: config::TIME_SLICE_TICKS,
             is_idle: false,
             wake_reason: None,
+            waiting_on: None,
             stack_top: 0,
             canary_addr: 0,
             switch_count: 0,
@@ -177,6 +187,7 @@ fn create_task_internal<const N: usize>(
             slice_remaining: config::TIME_SLICE_TICKS,
             is_idle,
             wake_reason: None,
+            waiting_on: None,
             stack_top: top,
             canary_addr,
             switch_count: 0,
@@ -243,6 +254,10 @@ pub extern "C" fn task_exit_handler() -> ! {
         assert!(!s.tasks[cur].is_idle, "idle task cannot exit");
         s.ready.remove(cur as u8);
         s.delay.remove(cur as u8);
+        if let Some(wq) = s.tasks[cur].waiting_on.take() {
+            // SAFETY: Protected by `CritSec`; `wq` outlives blocked waiters.
+            unsafe { (*wq.0).remove(cur as u8) };
+        }
         s.tasks[cur].state = TaskState::Terminated;
         s.exited_count += 1;
         arch::pend_context_switch();
@@ -372,6 +387,12 @@ pub fn set_priority(id: usize, new_prio: u8) {
                     return true;
                 }
             }
+            TaskState::Blocked | TaskState::Suspended => {
+                if let Some(wq) = s.tasks[id].waiting_on {
+                    // SAFETY: Protected by `CritSec`; `wq` is valid while task is waiting on it.
+                    unsafe { (*wq.0).reposition(id as u8, new_prio) };
+                }
+            }
             _ => {}
         }
         false
@@ -443,13 +464,21 @@ pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
 /// Wake a blocked task with `reason`. Returns `true` if preemption is needed.
 ///
 /// Atomic inside `CritSec`: if `wake_reason` is already set, another wake won
-/// the race and this call is a no-op.
+/// the race and this call is a no-op. Removes the task from both the delay
+/// list and any wait queue in the same critical section.
+///
+/// If the task was `Suspended` while blocked, it is removed from both lists
+/// and its `wake_reason` is recorded; `resume()` will later make it `Ready`.
 fn wake_task_locked(s: &mut Scheduler, id: usize, reason: WakeReason) -> bool {
     if s.tasks[id].wake_reason.is_some() {
         return false;
     }
     s.tasks[id].wake_reason = Some(reason);
     s.delay.remove(id as u8);
+    if let Some(wq) = s.tasks[id].waiting_on.take() {
+        // SAFETY: Protected by `CritSec`; `wq` is valid while task is waiting on it.
+        unsafe { (*wq.0).remove(id as u8) };
+    }
 
     if s.tasks[id].state == TaskState::Blocked {
         let prio = s.tasks[id].prio;
@@ -464,10 +493,23 @@ fn wake_task_locked(s: &mut Scheduler, id: usize, reason: WakeReason) -> bool {
     false
 }
 
-/// Block the currently running task with an optional wake deadline.
+/// Block the currently running task with an optional wake deadline, and
+/// optionally enqueue it into `wq`.
 ///
 /// Panics if called from an ISR, inside a critical section, or from the idle task.
 pub fn block_current(deadline: Option<u32>) -> WakeReason {
+    block_on_wait_queue(None, deadline)
+}
+
+/// Block the currently running task on `wq` with an optional wake deadline.
+///
+/// # Safety invariant
+/// If `wq` is `Some(ptr)`, `ptr` must remain valid until the task wakes and
+/// leaves `wq`.
+pub(crate) fn block_on_wait_queue(
+    wq: Option<*mut WaitQueue<{ config::MAX_TASKS }>>,
+    deadline: Option<u32>,
+) -> WakeReason {
     assert!(!arch::in_isr(), "cannot block/sleep inside an ISR");
     assert!(
         !arch::is_primask_set(),
@@ -481,6 +523,11 @@ pub fn block_current(deadline: Option<u32>) -> WakeReason {
         assert!(!s.tasks[cur].is_idle, "idle task cannot block/sleep");
         s.tasks[cur].state = TaskState::Blocked;
         s.tasks[cur].wake_reason = None;
+        s.tasks[cur].waiting_on = wq.map(WaitQueueRef);
+        if let Some(q) = wq {
+            // SAFETY: `q` is valid and protected by `CritSec`.
+            unsafe { (*q).insert(cur as u8, s.tasks[cur].prio) };
+        }
         if let Some(dl) = deadline {
             s.delay.insert(cur as u8, dl);
         }
@@ -496,6 +543,29 @@ pub fn block_current(deadline: Option<u32>) -> WakeReason {
             .wake_reason
             .take()
             .expect("task woken without WakeReason")
+    })
+}
+
+/// Wake `id` with `WakeReason::Signaled` inside an existing critical section.
+/// Returns `true` if `id` outranks the current task (preemption pended).
+pub(crate) fn wake_signaled_in_crit(_cs: &crit::CritSec, id: usize) -> bool {
+    // SAFETY: Caller holds `CritSec`.
+    let s = unsafe { SCHED.get_mut(_cs) };
+    wake_task_locked(s, id, WakeReason::Signaled)
+}
+
+/// Execute `sync_barrier()` if `need_preempt` is true (must be called outside `CritSec`).
+pub(crate) fn maybe_preempt(need_preempt: bool) {
+    if need_preempt {
+        sync_barrier();
+    }
+}
+
+/// Return `true` if task `id` is currently in the delay list.
+pub fn is_in_delay_list(id: usize) -> bool {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).delay.contains(id as u8) }
     })
 }
 

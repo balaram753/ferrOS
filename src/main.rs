@@ -664,13 +664,7 @@ mod stage3_tests {
     }
 }
 
-#[cfg(not(any(
-    feature = "test-stage1",
-    feature = "test-stage2",
-    feature = "test-stage3",
-    feature = "test-hardfault",
-    feature = "test-panic"
-)))]
+#[cfg(feature = "test-stage4")]
 mod stage4_tests {
     use core::sync::atomic::{AtomicU32, Ordering};
     use ferros::arch;
@@ -1001,6 +995,462 @@ mod stage4_tests {
     }
 }
 
+#[cfg(not(any(
+    feature = "test-stage1",
+    feature = "test-stage2",
+    feature = "test-stage3",
+    feature = "test-stage4",
+    feature = "test-hardfault",
+    feature = "test-panic"
+)))]
+mod stage5a_tests {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use ferros::arch;
+    use ferros::config;
+    use ferros::kernel::crit::{self, SyncCell};
+    use ferros::kernel::sched;
+    use ferros::kernel::sync::{EventFlags, Queue, Semaphore, SyncError, WaitMode};
+    use ferros::kernel::task::StaticStack;
+    use ferros::println;
+
+    static STACK_SUP: StaticStack<1536> = StaticStack::new();
+    static STACK_A: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_B: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_C: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_D: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+    static STACK_E: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+
+    static SEM_ORDER: Semaphore = Semaphore::new(0, 4);
+    static SEM_HANDOFF: Semaphore = Semaphore::new(0, 1);
+    static SEM_TO: Semaphore = Semaphore::new(0, 1);
+    static SEM_RACE: Semaphore = Semaphore::new(0, 1);
+    static SEM_ISR: Semaphore = Semaphore::new(0, 1);
+
+    static Q_STRESS: Queue<u32, 4> = Queue::new();
+    static Q_ISR: Queue<u32, 2> = Queue::new();
+
+    static EV_TEST: EventFlags = EventFlags::new();
+    static EV_ISR: EventFlags = EventFlags::new();
+
+    struct OrderBuf {
+        buf: [u8; 16],
+        len: usize,
+    }
+    static ORDER: SyncCell<OrderBuf> = SyncCell::new(OrderBuf { buf: [0; 16], len: 0 });
+    fn order_clear() {
+        crit::with_crit(|cs| unsafe { ORDER.get_mut(cs).len = 0 });
+    }
+    fn order_push(v: u8) {
+        crit::with_crit(|cs| {
+            let o = unsafe { ORDER.get_mut(cs) };
+            if o.len < o.buf.len() {
+                o.buf[o.len] = v;
+                o.len += 1;
+            }
+        });
+    }
+    fn order_eq(exp: &[u8]) -> bool {
+        crit::with_crit(|cs| {
+            let o = unsafe { ORDER.get_mut(cs) };
+            &o.buf[..o.len] == exp
+        })
+    }
+
+    static TEST_MODE: AtomicU32 = AtomicU32::new(0);
+    static DROP_COUNT: AtomicU32 = AtomicU32::new(0);
+    static RACE_RES: AtomicU32 = AtomicU32::new(0);
+    static ISR_STEP: AtomicU32 = AtomicU32::new(0);
+    static PROD_DONE: AtomicU32 = AtomicU32::new(0);
+    static CONS_COUNT: AtomicU32 = AtomicU32::new(0);
+    static LAST_SEQ: [AtomicU32; 3] = [
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+    ];
+
+    struct DropItem {
+        val: u32,
+    }
+    impl Drop for DropItem {
+        fn drop(&mut self) {
+            DROP_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct Ids {
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+        e: usize,
+    }
+    static IDS: SyncCell<Ids> = SyncCell::new(Ids {
+        a: 0,
+        b: 0,
+        c: 0,
+        d: 0,
+        e: 0,
+    });
+    fn get_ids() -> (usize, usize, usize, usize, usize) {
+        crit::with_crit(|cs| {
+            let i = unsafe { IDS.get_mut(cs) };
+            (i.a, i.b, i.c, i.d, i.e)
+        })
+    }
+
+    extern "C" fn worker_a(arg: usize) -> ! {
+        loop {
+            match TEST_MODE.load(Ordering::Acquire) {
+                2 => {
+                    let _ = SEM_ORDER.take();
+                    order_push(arg as u8);
+                }
+                3 => {
+                    let _ = SEM_HANDOFF.take();
+                    order_push(b'H');
+                    // Thief must see empty semaphore
+                    assert_eq!(SEM_HANDOFF.try_take(), Err(SyncError::WouldBlock));
+                }
+                4 => {
+                    let _ = SEM_TO.take_timeout(20);
+                }
+                5 => {
+                    let res = SEM_RACE.take_timeout(5);
+                    RACE_RES.store(if res.is_ok() { 1 } else { 2 }, Ordering::Release);
+                }
+                6 => {
+                    // Producer 0: 3334 items (0..3334)
+                    for seq in 1..=3334u32 {
+                        let _ = Q_STRESS.send(seq);
+                    }
+                    PROD_DONE.fetch_add(1, Ordering::AcqRel);
+                }
+                8 => {
+                    let f = EV_TEST.wait(0b0001, WaitMode::Any, true).unwrap();
+                    assert_ne!(f & 0b0001, 0);
+                    order_push(b'1');
+                }
+                9 => {
+                    let _ = SEM_ISR.take();
+                    order_push(b'S');
+                    let v = Q_ISR.recv().unwrap();
+                    assert_eq!(v, 0xABCD);
+                    order_push(b'Q');
+                    let f = EV_ISR.wait(0x04, WaitMode::Any, true).unwrap();
+                    assert_eq!(f & 0x04, 0x04);
+                    order_push(b'E');
+                }
+                _ => {}
+            }
+            let me = sched::current_task();
+            sched::suspend(me);
+        }
+    }
+
+    extern "C" fn worker_b(arg: usize) -> ! {
+        loop {
+            match TEST_MODE.load(Ordering::Acquire) {
+                2 => {
+                    let _ = SEM_ORDER.take();
+                    order_push(arg as u8);
+                }
+                6 => {
+                    // Producer 1: 3333 items
+                    for seq in 1..=3333u32 {
+                        let _ = Q_STRESS.send(10_000 + seq);
+                    }
+                    PROD_DONE.fetch_add(1, Ordering::AcqRel);
+                }
+                8 => {
+                    let f = EV_TEST.wait(0b0001, WaitMode::Any, true).unwrap();
+                    assert_ne!(f & 0b0001, 0);
+                    order_push(b'2');
+                }
+                _ => {}
+            }
+            let me = sched::current_task();
+            sched::suspend(me);
+        }
+    }
+
+    extern "C" fn worker_c(arg: usize) -> ! {
+        loop {
+            match TEST_MODE.load(Ordering::Acquire) {
+                2 => {
+                    let _ = SEM_ORDER.take();
+                    order_push(arg as u8);
+                }
+                6 => {
+                    // Producer 2: 3333 items
+                    for seq in 1..=3333u32 {
+                        let _ = Q_STRESS.send(20_000 + seq);
+                    }
+                    PROD_DONE.fetch_add(1, Ordering::AcqRel);
+                }
+                8 => {
+                    let f = EV_TEST.wait(0b0011, WaitMode::All, false).unwrap();
+                    assert_eq!(f & 0b0011, 0b0011);
+                    order_push(b'3');
+                }
+                _ => {}
+            }
+            let me = sched::current_task();
+            sched::suspend(me);
+        }
+    }
+
+    extern "C" fn worker_d(arg: usize) -> ! {
+        loop {
+            match TEST_MODE.load(Ordering::Acquire) {
+                2 => {
+                    let _ = SEM_ORDER.take();
+                    order_push(arg as u8);
+                }
+                6 => {
+                    // Consumer 0
+                    while CONS_COUNT.load(Ordering::Acquire) < 10_000 {
+                        if let Ok(item) = Q_STRESS.recv_timeout(2) {
+                            let p = (item / 10_000) as usize;
+                            let seq = item % 10_000;
+                            let prev = LAST_SEQ[p].swap(seq, Ordering::AcqRel);
+                            assert_eq!(prev + 1, seq, "out-of-order item for prod {}", p);
+                            CONS_COUNT.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let me = sched::current_task();
+            sched::suspend(me);
+        }
+    }
+
+    extern "C" fn worker_e(_arg: usize) -> ! {
+        loop {
+            if TEST_MODE.load(Ordering::Acquire) == 6 {
+                // Consumer 1
+                while CONS_COUNT.load(Ordering::Acquire) < 10_000 {
+                    if let Ok(item) = Q_STRESS.recv_timeout(2) {
+                        let p = (item / 10_000) as usize;
+                        let seq = item % 10_000;
+                        let prev = LAST_SEQ[p].swap(seq, Ordering::AcqRel);
+                        assert_eq!(prev + 1, seq, "out-of-order item for prod {}", p);
+                        CONS_COUNT.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            let me = sched::current_task();
+            sched::suspend(me);
+        }
+    }
+
+    fn irq0_sync_handler() {
+        match ISR_STEP.load(Ordering::Acquire) {
+            1 => {
+                SEM_ISR.give_from_isr().unwrap();
+            }
+            2 => {
+                Q_ISR.send_from_isr(0xABCD).unwrap();
+            }
+            3 => {
+                EV_ISR.set_from_isr(0x04);
+            }
+            _ => {}
+        }
+    }
+
+    extern "C" fn supervisor_task(_arg: usize) -> ! {
+        let (a, b, c, d, e) = get_ids();
+        let reload = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) - 1;
+        arch::init_systick(reload);
+
+        // Test 2: Waiters wake in priority order, FIFO between equals
+        TEST_MODE.store(2, Ordering::Release);
+        order_clear();
+        sched::set_priority(a, 10);
+        sched::set_priority(b, 5);
+        sched::set_priority(c, 10);
+        sched::set_priority(d, 5);
+        sched::resume(a);
+        sched::resume(b);
+        sched::resume(c);
+        sched::resume(d);
+        sched::sleep(2); // all 4 block on SEM_ORDER in order a, b, c, d
+        for _ in 0..4 {
+            SEM_ORDER.give().unwrap();
+        }
+        sched::sleep(2);
+        assert!(order_eq(b"BDAC"), "Test 2 failed: wrong waiter wake order");
+        println!("Test 2 (waiters wake prio order + FIFO equals [B,D,A,C]): PASS");
+
+        // Test 3: Direct handoff (no token stealing) + max semaphore bound
+        assert_eq!(SEM_HANDOFF.give(), Ok(()));
+        assert_eq!(SEM_HANDOFF.give(), Err(SyncError::Full));
+        assert_eq!(SEM_HANDOFF.try_take(), Ok(()));
+        TEST_MODE.store(3, Ordering::Release);
+        order_clear();
+        sched::set_priority(a, 1);
+        sched::resume(a);
+        sched::sleep(1); // `a` blocks on SEM_HANDOFF
+        SEM_HANDOFF.give().unwrap(); // `a` (prio 1) preempts immediately and takes token
+        assert!(order_eq(b"H"));
+        assert_eq!(SEM_HANDOFF.try_take(), Err(SyncError::WouldBlock));
+        println!("Test 3 (direct handoff prevents stealing & max bound): PASS");
+
+        // Test 4: Timeouts are never early, and task is gone from both lists afterwards
+        let t0 = sched::tick_count();
+        assert_eq!(SEM_TO.take_timeout(15), Err(SyncError::Timeout));
+        let elapsed = sched::tick_count().wrapping_sub(t0);
+        assert!(elapsed >= 15, "timeout was early: {}", elapsed);
+        let me = sched::current_task();
+        assert!(!sched::is_in_delay_list(me), "still in delay list after timeout");
+
+        // Also verify signaled task leaves delay list
+        TEST_MODE.store(4, Ordering::Release);
+        sched::set_priority(a, 3);
+        sched::resume(a);
+        sched::sleep(2);
+        assert!(sched::is_in_delay_list(a));
+        SEM_TO.give().unwrap();
+        assert!(!sched::is_in_delay_list(a), "signaled task still in delay list!");
+        sched::sleep(2);
+        println!("Test 4 (timeouts never early & removed from both lists): PASS");
+
+        // Test 5: Signal and timeout on the same tick (both orders)
+        TEST_MODE.store(5, Ordering::Release);
+        // Order A: timeout runs first, then give() -> token goes to count (1)
+        RACE_RES.store(0, Ordering::Release);
+        sched::set_priority(a, 3);
+        sched::resume(a);
+        sched::sleep(2);
+        crit::with_crit(|_| {
+            // Advance ticks until `a`'s deadline expires inside this critical section
+            while sched::is_in_delay_list(a) {
+                sched::on_systick();
+            }
+            SEM_RACE.give().unwrap();
+        });
+        sched::sleep(2);
+        assert_eq!(RACE_RES.load(Ordering::Acquire), 2); // Timeout won
+        assert_eq!(SEM_RACE.try_take(), Ok(())); // Token not lost!
+
+        // Order B: give() runs first, then on_systick -> signal wins, count == 0
+        RACE_RES.store(0, Ordering::Release);
+        sched::resume(a);
+        sched::sleep(2);
+        crit::with_crit(|_| {
+            SEM_RACE.give().unwrap();
+            for _ in 0..10 {
+                sched::on_systick();
+            }
+        });
+        sched::sleep(2);
+        assert_eq!(RACE_RES.load(Ordering::Acquire), 1); // Signal won
+        assert_eq!(SEM_RACE.try_take(), Err(SyncError::WouldBlock)); // No extra token
+        println!("Test 5 (same-tick signal vs timeout race, both orders): PASS");
+
+        // Test 6: 3 producers, 2 consumers, 10,000 items through Queue<u32, 4>
+        TEST_MODE.store(6, Ordering::Release);
+        PROD_DONE.store(0, Ordering::Release);
+        CONS_COUNT.store(0, Ordering::Release);
+        for s in &LAST_SEQ {
+            s.store(0, Ordering::Release);
+        }
+        sched::set_priority(a, 6);
+        sched::set_priority(b, 6);
+        sched::set_priority(c, 6);
+        sched::set_priority(d, 5);
+        sched::set_priority(e, 5);
+        sched::resume(a);
+        sched::resume(b);
+        sched::resume(c);
+        sched::resume(d);
+        sched::resume(e);
+        while CONS_COUNT.load(Ordering::Acquire) < 10_000 {
+            sched::sleep(2);
+        }
+        assert_eq!(PROD_DONE.load(Ordering::Acquire), 3);
+        assert_eq!(LAST_SEQ[0].load(Ordering::Acquire), 3334);
+        assert_eq!(LAST_SEQ[1].load(Ordering::Acquire), 3333);
+        assert_eq!(LAST_SEQ[2].load(Ordering::Acquire), 3333);
+        println!("Test 6 (3 producers, 2 consumers, 10000 items): PASS");
+
+        // Test 7: Queue full/empty, timed-out send returns item, Drop count
+        DROP_COUNT.store(0, Ordering::Release);
+        {
+            let q: Queue<DropItem, 2> = Queue::new();
+            assert!(matches!(q.try_recv(), Err(SyncError::WouldBlock)));
+            assert!(q.try_send(DropItem { val: 1 }).is_ok());
+            assert!(q.try_send(DropItem { val: 2 }).is_ok());
+            let Err((returned, err)) = q.send_timeout(DropItem { val: 99 }, 4) else {
+                panic!("expected timeout on full queue");
+            };
+            assert_eq!(err, SyncError::Timeout);
+            assert_eq!(returned.val, 99);
+            assert_eq!(DROP_COUNT.load(Ordering::Acquire), 0);
+            drop(returned);
+            assert_eq!(DROP_COUNT.load(Ordering::Acquire), 1);
+            // Dropping `q` must drop the 2 items inside
+        }
+        assert_eq!(DROP_COUNT.load(Ordering::Acquire), 3);
+        println!("Test 7 (queue full/empty, timeout returns item, drop): PASS");
+
+        // Test 8: Event flags any, all, clear, multiple waiters woken by one set()
+        TEST_MODE.store(8, Ordering::Release);
+        order_clear();
+        sched::set_priority(a, 4);
+        sched::set_priority(b, 6);
+        sched::set_priority(c, 8);
+        sched::resume(a);
+        sched::resume(b);
+        sched::resume(c);
+        sched::sleep(2);
+        let rem = EV_TEST.set(0b0011);
+        sched::sleep(2);
+        assert!(order_eq(b"123"), "Test 8 failed: not all waiters woken in prio order");
+        assert_eq!(rem, 0b0010, "flags cleared too early or wrong clear mask");
+        assert_eq!(EV_TEST.try_wait(0b0001, WaitMode::Any, false), Err(SyncError::WouldBlock));
+        assert_eq!(EV_TEST.try_wait(0b0010, WaitMode::Any, true), Ok(0b0010));
+        println!("Test 8 (event flags any/all/clear & multi-wake): PASS");
+
+        // Test 9: ISR gives semaphore, sends queue, sets flag -> wakes high task
+        TEST_MODE.store(9, Ordering::Release);
+        order_clear();
+        arch::register_irq0(irq0_sync_handler);
+        sched::set_priority(a, 1);
+        sched::resume(a);
+        sched::sleep(1);
+        ISR_STEP.store(1, Ordering::Release);
+        arch::pend_irq0();
+        assert!(order_eq(b"S"));
+        ISR_STEP.store(2, Ordering::Release);
+        arch::pend_irq0();
+        assert!(order_eq(b"SQ"));
+        ISR_STEP.store(3, Ordering::Release);
+        arch::pend_irq0();
+        assert!(order_eq(b"SQE"));
+        println!("Test 9 (ISR give/send/set wakes high task): PASS");
+
+        arch::stop_systick();
+        println!("Stage 5A (WaitQueue, Semaphore, Queue, EventFlags): PASS");
+        arch::exit_qemu(true);
+    }
+
+    pub fn run() -> ! {
+        let _sup = sched::create_task(STACK_SUP.take(), supervisor_task, 0, 2);
+        let a = sched::create_suspended(STACK_A.take(), worker_a, b'A' as usize, 10);
+        let b = sched::create_suspended(STACK_B.take(), worker_b, b'B' as usize, 10);
+        let c = sched::create_suspended(STACK_C.take(), worker_c, b'C' as usize, 10);
+        let d = sched::create_suspended(STACK_D.take(), worker_d, b'D' as usize, 10);
+        let e = sched::create_suspended(STACK_E.take(), worker_e, b'E' as usize, 10);
+        crit::with_crit(|cs| {
+            // SAFETY: Single-threaded init before `sched::start()`.
+            *unsafe { IDS.get_mut(cs) } = Ids { a, b, c, d, e };
+        });
+        sched::start();
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ferros_main() -> ! {
     arch::init_uart();
@@ -1059,15 +1509,21 @@ pub extern "C" fn ferros_main() -> ! {
         stage3_tests::run();
     }
 
+    #[cfg(feature = "test-stage4")]
+    {
+        stage4_tests::run();
+    }
+
     #[cfg(not(any(
         feature = "test-stage1",
         feature = "test-stage2",
         feature = "test-stage3",
+        feature = "test-stage4",
         feature = "test-hardfault",
         feature = "test-panic"
     )))]
     {
-        stage4_tests::run();
+        stage5a_tests::run();
     }
 }
 
