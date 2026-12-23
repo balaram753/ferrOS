@@ -101,7 +101,9 @@ impl Semaphore {
                         return Step::TimedOut;
                     }
                 }
-                let cur = sched::prepare_block_in_crit(cs, Some(&raw mut s.waiters), deadline);
+                // SAFETY: Protected by `CritSec`; `as_ptr()` avoids creating `&mut` over `s`.
+                let wq_ptr = unsafe { &raw mut (*self.inner.as_ptr()).waiters };
+                let cur = sched::prepare_block_in_crit(cs, Some(wq_ptr), deadline);
                 Step::Block(cur)
             });
 
@@ -291,7 +293,9 @@ impl<T: Send, const N: usize> Queue<T, N> {
                     let _ = dl;
                     Step::TimedOut(item)
                 } else {
-                    let cur = sched::prepare_block_in_crit(cs, Some(&raw mut q.send_waiters), deadline);
+                    // SAFETY: Protected by `CritSec`; `as_ptr()` avoids creating `&mut` over `q`.
+                    let wq_ptr = unsafe { &raw mut (*self.inner.as_ptr()).send_waiters };
+                    let cur = sched::prepare_block_in_crit(cs, Some(wq_ptr), deadline);
                     Step::Block(item, cur)
                 }
             });
@@ -372,7 +376,9 @@ impl<T: Send, const N: usize> Queue<T, N> {
                     let _ = dl;
                     Step::TimedOut
                 } else {
-                    let cur = sched::prepare_block_in_crit(cs, Some(&raw mut q.recv_waiters), deadline);
+                    // SAFETY: Protected by `CritSec`; `as_ptr()` avoids creating `&mut` over `q`.
+                    let wq_ptr = unsafe { &raw mut (*self.inner.as_ptr()).recv_waiters };
+                    let cur = sched::prepare_block_in_crit(cs, Some(wq_ptr), deadline);
                     Step::Block(cur)
                 }
             });
@@ -519,7 +525,9 @@ impl EventFlags {
                     let _ = dl;
                     Step::TimedOut
                 } else {
-                    let cur = sched::prepare_block_in_crit(cs, Some(&raw mut e.waiters), deadline);
+                    // SAFETY: Protected by `CritSec`; `as_ptr()` avoids creating `&mut` over `e`.
+                    let wq_ptr = unsafe { &raw mut (*self.inner.as_ptr()).waiters };
+                    let cur = sched::prepare_block_in_crit(cs, Some(wq_ptr), deadline);
                     e.wait_mask[cur] = mask;
                     e.wait_mode[cur] = mode;
                     e.wait_clear[cur] = clear;
