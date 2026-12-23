@@ -37,6 +37,7 @@ static IRQ_SAMPLE_HI: AtomicU32 = AtomicU32::new(0);
 static IRQ_SAMPLE_DONE: AtomicU32 = AtomicU32::new(0);
 static IRQ_TARGET_TICK: AtomicU32 = AtomicU32::new(0);
 static IRQ_IN_WINDOW: AtomicU32 = AtomicU32::new(0);
+static IRQ_WAS_IN_WINDOW: AtomicU32 = AtomicU32::new(0);
 
 fn burn_cycles(cycles: u64) {
     let start = sched::now_cycles();
@@ -50,7 +51,7 @@ extern "C" fn load_worker(arg: usize) -> ! {
     let mut wake = sched::tick_count();
     while LOAD_DONE.load(Ordering::Acquire) == 0 {
         burn_cycles(cycles_per_10ms);
-        let _ = sched::sleep_until(&mut wake, 10);
+        let _ = sched::sleep_until(&mut wake, 20);
     }
     sched::exit();
 }
@@ -70,10 +71,14 @@ fn timer0_stage8_isr() {
             arch::arm_timer0_oneshot(10 * (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ));
         }
         4 => {
+            let cvr_before = arch::systick_cvr();
             let t = sched::now_cycles();
             let target = IRQ_TARGET_TICK.load(Ordering::Acquire);
-            if sched::tick_count() == target && arch::systick_cvr() > 10_000 {
+            if sched::tick_count() == target && cvr_before > 10_000 {
+                IRQ_WAS_IN_WINDOW.store(1, Ordering::Release);
                 IRQ_IN_WINDOW.fetch_add(1, Ordering::AcqRel);
+            } else {
+                IRQ_WAS_IN_WINDOW.store(0, Ordering::Release);
             }
             IRQ_SAMPLE_LO.store(t as u32, Ordering::Release);
             IRQ_SAMPLE_HI.store((t >> 32) as u32, Ordering::Release);
@@ -147,9 +152,9 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
 
     // Test 1: 50/30/20 CPU load across 3 tasks, shares within 2 points, sum == 100%
     LOAD_DONE.store(0, Ordering::Release);
-    let w50 = sched::create_task(STACK_W1.take(), load_worker, 62_500, 4);
-    let w30 = sched::create_task(STACK_W2.take(), load_worker, 37_500, 5);
-    let w20 = sched::create_task(STACK_W3.take(), load_worker, 25_000, 6);
+    let w50 = sched::create_task(STACK_W1.take(), load_worker, 124_000, 4);
+    let w30 = sched::create_task(STACK_W2.take(), load_worker, 74_000, 5);
+    let w20 = sched::create_task(STACK_W3.take(), load_worker, 49_000, 6);
     sched::sleep(2);
     sched::reset_cpu_stats();
     sched::sleep(400);
@@ -263,7 +268,53 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
     }
     let in_win = IRQ_IN_WINDOW.load(Ordering::Acquire);
     assert!(in_win > 0, "Test 2b sweep never landed inside the wrap window");
-    println!("Test 2b (higher-prio IRQ 1-cycle sweep, in_window={}): PASS", in_win);
+
+    // Early-in-tick sweep: call now_cycles() at the start of the tick so
+    // `last_cycles` fallback cannot hide a missed COUNTFLAG, and verify the
+    // returned timestamp is in the NEW tick (`base_tick + 1`).
+    let mut early_in_win = 0u32;
+    let period = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) as u64;
+    for d in 12380..=12560u32 {
+        let t0 = sched::tick_count();
+        while sched::tick_count() == t0 {
+            core::hint::spin_loop();
+        }
+        let t1 = sched::tick_count();
+        IRQ_TARGET_TICK.store(t1, Ordering::Release);
+        let prev = sched::now_cycles();
+        let base_tick = prev / period;
+        IRQ_SAMPLE_DONE.store(0, Ordering::Release);
+        arch::arm_timer0_oneshot(d);
+        while IRQ_SAMPLE_DONE.load(Ordering::Acquire) == 0 {
+            core::hint::spin_loop();
+        }
+        let irq_t = ((IRQ_SAMPLE_HI.load(Ordering::Acquire) as u64) << 32)
+            | (IRQ_SAMPLE_LO.load(Ordering::Acquire) as u64);
+        assert!(
+            irq_t >= prev,
+            "Test 2b (early) failed at d={}: went backwards! prev={}, irq={}",
+            d,
+            prev,
+            irq_t
+        );
+        if IRQ_WAS_IN_WINDOW.load(Ordering::Acquire) != 0 {
+            early_in_win += 1;
+            assert_eq!(
+                irq_t / period,
+                base_tick + 1,
+                "Test 2b (early) failed at d={}: wrong tick! got={}, expected={}",
+                d,
+                irq_t / period,
+                base_tick + 1
+            );
+        }
+    }
+    assert!(early_in_win > 0, "Test 2b (early) never landed inside the wrap window");
+    println!(
+        "Test 2b (higher-prio IRQ 1-cycle sweep, in_window={}, early_in_window={}): PASS",
+        in_win,
+        early_in_win
+    );
 
     // Test 3: Mostly sleeping system shows idle near 100%
     sched::reset_cpu_stats();
@@ -358,6 +409,10 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
 }
 
 pub fn run() -> ! {
+    let mut pre = [TaskStat::empty(); config::MAX_TASKS];
+    let n_pre = sched::stats_snapshot(&mut pre);
+    assert_eq!(n_pre, 0);
+    sched::print_cpu_stats();
     let _sup = sched::create_task(STACK_SUP.take(), supervisor_task, 0, 2);
     sched::start();
 }

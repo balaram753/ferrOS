@@ -42,6 +42,7 @@ cargo run --example blinky
 cargo run --example producer_consumer
 cargo run --example priority_inversion
 cargo run --example stats
+cargo run --example readme_minimal
 ```
 
 Run host unit tests (pure scheduler/list/tick logic):
@@ -83,6 +84,7 @@ Minimal example:
 #![no_std]
 #![no_main]
 
+use core::panic::PanicInfo;
 use ferros::{arch, config, kernel::{sched, task::StaticStack}, println};
 
 static STACK: StaticStack<1024> = StaticStack::new();
@@ -102,6 +104,12 @@ pub extern "C" fn ferros_main() -> ! {
     arch::init_uart();
     let _ = sched::create_task(STACK.take(), worker, 0, 5);
     sched::start();
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    println!("\n[KERNEL PANIC] {}", info);
+    arch::exit_qemu(false);
 }
 ```
 

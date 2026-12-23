@@ -169,7 +169,7 @@ Cortex-M3 on `lm3s6965evb` implements **3 priority bits** (values `0x00`, `0x20`
    - Entering a critical section reads `PRIMASK`, executes `cpsid i`, and returns an RAII `CritSec { prev_primask: u32 }` guard.
    - Dropping `CritSec` restores `PRIMASK` only if interrupts were previously enabled (`prev_primask & 1 == 0`).
    - This makes critical sections **naturally nestable** without a global nesting counter bug, and guarantees interrupts are re-enabled even on early return.
-   - Critical sections are kept O(1) and never held across `wfi` or blocking loops.
+   - Critical sections are bounded by small fixed configuration constants (`O(MAX_TASKS)` / `O(MAX_TIMERS)` for queue/list/stats/deadlock scans, `O(1)` for ready-bitmap lookup) and are never held across `wfi`, blocking waits, or UART printing.
 
 3. **Blocking, Timeouts & Wait Queues**:
    - `Mutex<T>`, `Semaphore`, `EventFlags`, and `Queue<T, N>` maintain waiter lists ordered by **effective priority** (highest priority = lowest number woken first, FIFO within equal priority).
@@ -194,7 +194,7 @@ Cortex-M3 on `lm3s6965evb` implements **3 priority bits** (values `0x00`, `0x20`
    - Calling any blocking function (`sleep`, `sleep_until`, `Semaphore::take`, `Queue::send`/`recv`, `EventFlags::wait`, `Mutex::lock`, and their `_timeout` variants) from an ISR (`IPSR != 0`), inside a critical section (`PRIMASK != 0`), from the idle task, or from a software timer callback panics immediately — even when the resource is already available.
    - `Mutex::lock()` panics on self-lock, deadlock cycles, or if a task exits while holding a mutex.
    - `sleep(n)` panics if `n > 2^31 - 2`; `timer::create` / `change_period` reject `period == 0 || period > 2^30` (`TimerError::InvalidPeriod`).
-   - `try_*` and `*_from_isr` functions return `SyncError` (`WouldBlock`, `Timeout`, `Full`, `MaxCount`) or `TimerError` without blocking.
+   - `try_*` and `*_from_isr` functions return `SyncError` (`WouldBlock`, `Timeout`, `Full`) or `TimerError` without blocking.
 
 5. **ISR-Safe Primitives**:
    - `Semaphore::give_from_isr()`, `Queue::send_from_isr()`, `EventFlags::set_from_isr()`, `sched::resume_from_isr()`, and `timer::start_from_isr()` / `stop_from_isr()` / `reset_from_isr()` never block.
@@ -219,7 +219,7 @@ Cortex-M3 on `lm3s6965evb` implements **3 priority bits** (values `0x00`, `0x20`
 
 ---
 
-## 7. Testing Strategy
+## 6. Testing Strategy
 
 - **Host unit tests (`cargo test --target x86_64-pc-windows-msvc`)**: Pure logic modules (`ReadyLists`, `WaitQueue`, `DelayList`, `TimerList`, wrap-safe tick math) are tested on the host.
 - **QEMU integration tests**:
@@ -231,7 +231,7 @@ Cortex-M3 on `lm3s6965evb` implements **3 priority bits** (values `0x00`, `0x20`
 
 ---
 
-## 8. File Structure
+## 7. File Structure
 
 ```
 e:\R-RTOS\

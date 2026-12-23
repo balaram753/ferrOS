@@ -270,7 +270,12 @@ foreach ($profile in @("dev", "release")) {
     )
 
     Invoke-FerrosCase -Name "$profile/demo" -CargoArgs $profArgs -ExpectedExit 0 -RequiredPatterns @(
-        "ferros v0.1.0 demo complete."
+        "ferros v0.1.1 demo complete."
+    )
+
+    Invoke-FerrosCase -Name "$profile/example-readme-minimal" -CargoArgs ($profArgs + @("--example", "readme_minimal")) -ExpectedExit 0 -RequiredPatterns @(
+        "tick 0: hello 0",
+        "tick 20: hello 2"
     )
 
     Invoke-FerrosCase -Name "$profile/example-blinky" -CargoArgs ($profArgs + @("--example", "blinky")) -ExpectedExit 0 -RequiredPatterns @(

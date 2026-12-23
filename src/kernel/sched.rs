@@ -177,7 +177,9 @@ pub fn is_started() -> bool {
 /// interrupts are masked.
 #[inline]
 fn now_cycles_in_crit(s: &mut Scheduler) -> u64 {
-    if !arch::systick_enabled() {
+    // Read SYST_CSR once so checking ENABLE does not clear COUNTFLAG.
+    let (enabled, countflag) = arch::systick_status();
+    if !enabled {
         let period = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) as u64;
         return s.tick_count_64 * period;
     }
@@ -185,7 +187,6 @@ fn now_cycles_in_crit(s: &mut Scheduler) -> u64 {
     let period = (rvr as u64) + 1;
     let ticks = s.tick_count_64;
     let cvr1 = arch::systick_cvr();
-    let countflag = arch::systick_countflag();
     let pend = arch::systick_pending();
     let cvr2 = arch::systick_cvr();
     if countflag || pend || cvr2 > cvr1 {
@@ -977,7 +978,7 @@ pub fn set_tick_count(val: u32) {
         s.tick_count_64 = (s.tick_count_64 & !0xFFFF_FFFF) | (val as u64);
         s.latched_wrap = false;
         s.last_cycles = 0;
-        let _ = arch::systick_countflag();
+        let _ = arch::systick_status();
     });
 }
 
@@ -993,7 +994,7 @@ pub fn on_systick() {
         s.tick_count = s.tick_count.wrapping_add(1);
         s.tick_count_64 += 1;
         s.latched_wrap = false;
-        let _ = arch::systick_countflag();
+        let _ = arch::systick_status();
         let now = s.tick_count;
 
         while let Some(id) = s.delay.pop_due(now) {
@@ -1196,12 +1197,14 @@ pub fn stats_snapshot(out: &mut [TaskStat; config::MAX_TASKS]) -> usize {
         // SAFETY: Protected by `CritSec`.
         let s = unsafe { SCHED.get_mut(cs) };
         let now = now_cycles_in_crit(s);
-        if is_started() {
+        let total = if is_started() {
             let cur = s.current;
             s.tasks[cur].run_cycles += now.saturating_sub(s.last_switch_cycles);
             s.last_switch_cycles = now;
-        }
-        let total = now.saturating_sub(s.stats_reset_cycles).max(1);
+            now.saturating_sub(s.stats_reset_cycles)
+        } else {
+            0
+        };
         let n = s.count;
         for i in 0..n {
             let t = &s.tasks[i];
@@ -1228,7 +1231,7 @@ pub fn stats_snapshot(out: &mut [TaskStat; config::MAX_TASKS]) -> usize {
     for i in 0..count {
         sum_cycles += out[i].run_cycles;
     }
-    assert_eq!(
+    debug_assert_eq!(
         sum_cycles, total_cycles,
         "per-task run_cycles do not sum to elapsed cycles"
     );

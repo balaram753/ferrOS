@@ -185,16 +185,16 @@ pub fn systick_rvr() -> u32 {
     }
 }
 
-/// Return true if SysTick is enabled.
+/// Read `SYST_CSR` once and return `(enabled, countflag)` (clears `COUNTFLAG`).
 #[inline]
-pub fn systick_enabled() -> bool {
+pub fn systick_status() -> (bool, bool) {
     #[cfg(target_arch = "arm")]
     {
-        cortex_m::context::systick_enabled()
+        cortex_m::context::systick_status()
     }
     #[cfg(not(target_arch = "arm"))]
     {
-        false
+        (false, false)
     }
 }
 
@@ -204,19 +204,6 @@ pub fn systick_pending() -> bool {
     #[cfg(target_arch = "arm")]
     {
         cortex_m::context::systick_pending()
-    }
-    #[cfg(not(target_arch = "arm"))]
-    {
-        false
-    }
-}
-
-/// Read and clear `SYST_CSR.COUNTFLAG` (true if SysTick counted down to 0).
-#[inline]
-pub fn systick_countflag() -> bool {
-    #[cfg(target_arch = "arm")]
-    {
-        cortex_m::context::systick_countflag()
     }
     #[cfg(not(target_arch = "arm"))]
     {

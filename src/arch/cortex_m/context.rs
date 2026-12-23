@@ -100,11 +100,16 @@ pub fn systick_rvr() -> u32 {
     unsafe { SYST_RVR.read_volatile() & 0x00FF_FFFF }
 }
 
-/// Return true if SysTick is currently enabled (`SYST_CSR.ENABLE == 1`).
+/// Read `SYST_CSR` once and return `(enabled, countflag)`.
+///
+/// Note: reading `SYST_CSR` clears `COUNTFLAG` (bit 16) in hardware, so
+/// callers must read both bits from a single read rather than calling
+/// separate helpers.
 #[inline]
-pub fn systick_enabled() -> bool {
-    // SAFETY: Reading `SYST_CSR` has no side effects.
-    unsafe { (SYST_CSR.read_volatile() & 1) != 0 }
+pub fn systick_status() -> (bool, bool) {
+    // SAFETY: Reading `SYST_CSR` atomically returns and clears `COUNTFLAG`.
+    let csr = unsafe { SYST_CSR.read_volatile() };
+    ((csr & 1) != 0, (csr & (1 << 16)) != 0)
 }
 
 /// Return true if the SysTick interrupt is pending in `SCB.ICSR.PENDSTSET` (bit 26).
@@ -112,14 +117,6 @@ pub fn systick_enabled() -> bool {
 pub fn systick_pending() -> bool {
     // SAFETY: Reading `SCB_ICSR` has no side effects and does not clear flags.
     unsafe { (SCB_ICSR.read_volatile() & (1 << 26)) != 0 }
-}
-
-/// Read and clear `SYST_CSR.COUNTFLAG` (bit 16: true if SysTick wrapped to 0
-/// since the last `SYST_CSR` read).
-#[inline]
-pub fn systick_countflag() -> bool {
-    // SAFETY: Reading `SYST_CSR` atomically returns and clears `COUNTFLAG`.
-    unsafe { (SYST_CSR.read_volatile() & (1 << 16)) != 0 }
 }
 
 /// Stop SysTick (useful once a test finishes).
