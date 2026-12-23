@@ -234,7 +234,7 @@ Cortex-M3 on `lm3s6965evb` implements **3 priority bits** (values `0x00`, `0x20`
 ## 7. File Structure
 
 ```
-e:\R-RTOS\
+ferros/
 ├── Cargo.toml
 ├── .cargo/config.toml        # Default target thumbv7m-none-eabi + runner
 ├── link.ld                   # Linker script for lm3s6965evb (256K Flash, 64K RAM, MSP guard)

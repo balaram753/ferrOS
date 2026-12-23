@@ -1,6 +1,33 @@
-# ferros
+# ferrOS
 
 `ferros` is a small, preemptive, `#![no_std]` `#![no_main]` real-time operating system (RTOS) kernel written from scratch in stable Rust for ARM Cortex-M3 (`thumbv7m-none-eabi`, QEMU `lm3s6965evb`). It has **zero external crates**, **zero heap allocation**, and **zero `static mut`**, with all CPU-specific code isolated behind `src/arch/mod.rs`.
+
+Status: work in progress. We are actively working on ferrOS and will keep updating it for better performance.
+
+## Benchmarks (QEMU only)
+
+Instructions executed per operation. Lower is better.
+
+| Operation | FreeRTOS | FreeRTOS + checks | ferrOS |
+|---|---|---|---|
+| Task switch | 57 | 127 | 196 |
+| Semaphore give + take | 78 | 131 | 72 |
+| Mutex lock + unlock | 101 | 159 | 136 |
+| Queue send + receive | 135 | 188 | 155 |
+| Semaphore ping-pong | 574 | 937 | 625 |
+| Queue to a waiting task | 556 | 859 | 650 |
+| Event flag wakes a task | 396 | 595 | 603 |
+| Resume + suspend | 259 | 453 | 428 |
+| Mutex with a waiting task | 1225 | 1927 | 1537 |
+| Interrupt to task | 173 | 282 | 315 |
+| Tick interrupt | 52 | 52 | 83 |
+
+- Measured in QEMU 8.2.2 (lm3s6965evb), not on real hardware. These are instruction counts, not time or CPU cycles, and averages, not worst cases.
+- Compared with FreeRTOS-Kernel V11.3.3, built with -O2 and link-time optimisation.
+- "FreeRTOS + checks" turns on asserts, stack overflow checks and run-time stats. ferrOS always has similar checks on, plus an MPU stack guard.
+- ferrOS is lower in 7 of 11 tests against FreeRTOS + checks, and in 1 of 11 against plain FreeRTOS.
+- We are working on task switching and interrupt handling next, and will update these numbers.
+- See [benchmarks/README.md](benchmarks/README.md) for how to reproduce them.
 
 ## Features
 
@@ -61,13 +88,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-all.ps1
    ```powershell
    cargo build
    ```
-2. Start QEMU halted and listening on GDB port `1234` inside WSL:
+2. Start QEMU halted and listening on GDB port `1234` inside WSL (from the repository root):
    ```powershell
-   wsl -e qemu-system-arm -M lm3s6965evb -cpu cortex-m3 -nographic -semihosting-config enable=on,target=native -s -S -kernel /mnt/e/R-RTOS/target/thumbv7m-none-eabi/debug/ferros
+   wsl -e qemu-system-arm -M lm3s6965evb -cpu cortex-m3 -nographic -semihosting-config enable=on,target=native -s -S -kernel target/thumbv7m-none-eabi/debug/ferros
    ```
 3. Connect from a second terminal with `gdb-multiarch`:
    ```powershell
-   wsl -e gdb-multiarch /mnt/e/R-RTOS/target/thumbv7m-none-eabi/debug/ferros -ex "target remote :1234" -ex "b ferros_main" -ex "c"
+   wsl -e gdb-multiarch target/thumbv7m-none-eabi/debug/ferros -ex "target remote :1234" -ex "b ferros_main" -ex "c"
    ```
 
 ## API Overview

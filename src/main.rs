@@ -34,7 +34,7 @@ extern "C" fn demo_consumer(_arg: usize) -> ! {
         println!("demo: received item {} at tick {}", item, sched::tick_count());
     }
     sched::print_cpu_stats();
-    println!("ferros v0.1.1 demo complete.");
+    println!("ferros v0.1.2 demo complete.");
     arch::exit_qemu(true);
 }
 
@@ -46,7 +46,7 @@ pub extern "C" fn ferros_main() -> ! {
     arch::init_mpu();
 
     println!("========================================");
-    println!("ferros v0.1.1 (Cortex-M3 / lm3s6965evb)");
+    println!("ferros v0.1.2 (Cortex-M3 / lm3s6965evb)");
 
     #[cfg(any(
         feature = "test-stage1",
