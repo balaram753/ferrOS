@@ -10,6 +10,10 @@ Compares ferros v0.1.2 with FreeRTOS-Kernel V11.3.3, ARM_CM3 port, on the QEMU `
 
 `FREERTOS_SRC` is required and must point to a FreeRTOS-Kernel source tree. Set `FERROS`, `CARGO` or `OUT` to override the default paths (`FERROS` defaults to the repository root). No FreeRTOS source file is modified.
 
+To redraw the chart after a new run, save the output of `run.sh` as `results.txt`, then run this from the repository root:
+
+    python3 benchmarks/chart.py
+
 ## What is compared
 
 - FreeRTOS: static allocation, preemption, time slicing, CLZ task selection, no extra checks.

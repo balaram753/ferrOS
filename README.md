@@ -8,6 +8,11 @@ Status: work in progress. We are actively working on ferrOS and will keep updati
 
 Instructions executed per operation. Lower is better.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/chart-dark.svg">
+  <img alt="Bar chart of instructions per kernel operation for FreeRTOS, FreeRTOS with checks, and ferrOS, measured in QEMU. The table below has the same numbers." src="benchmarks/chart-light.svg" width="860">
+</picture>
+
 | Operation | FreeRTOS | FreeRTOS + checks | ferrOS |
 |---|---|---|---|
 | Task switch | 57 | 127 | 196 |
