@@ -53,7 +53,7 @@ High Addr (stack_top) -> +-----------------------------------+
 Low Addr (stack_base) -> +-----------------------------------+
 ```
 
-- When a task is switched in, the MPU configures a 32-byte **No-Access** region (`AP = 0b000`, denying both privileged and unprivileged access) at `stack_base` (32-byte aligned), followed by `dsb` and `isb` so the new region takes effect immediately.
+- When a task is switched in, the MPU configures a 32-byte **No-Access** region (`AP = 0b000`, denying both privileged and unprivileged access) at `stack_base` (32-byte aligned) with one `RBAR` write and a `dsb`. The exception return that follows synchronizes the pipeline, so the new guard is active before the task runs.
 - Software stack canary (`0xDEAD_BEEF`) and watermark (`0xA5A5_A5A5`) sit **just above** the guard region (never inside it, or checking the canary would fault).
 - **Large stack frame caveat**: A single function with a stack frame larger than 32 bytes (e.g. a large local array) can jump over the 32-byte guard region without touching it. Keep task stack frames small or place larger buffers in static memory.
 - **Exception frame validity (`MSTKERR`)**: On stack overflow into the MPU guard, the hardware exception entry itself may fail to push the 8-word frame (`CFSR.MMFSR.MSTKERR`). The fault handler must check `MSTKERR` before dereferencing the stacked frame pointer.
@@ -150,7 +150,7 @@ Cortex-M3 on `lm3s6965evb` implements **3 priority bits** (values `0x00`, `0x20`
      - Stores `outgoing_psp` in `current_task.sp`.
      - Selects highest-priority `Ready` task (`ready_bitmap.leading_zeros() as u8` via `CLZ`, where `0` is highest).
      - Rotates round-robin head if time slice expired.
-     - Updates MPU guard region for the incoming task's stack (`dsb` + `isb`).
+     - Updates MPU guard region for the incoming task's stack (`dsb`, then exception return).
      - Updates per-task CPU cycle/tick accounting.
      - Returns `incoming_task.sp`.
    - `ldmia r0!, {r4-r11}` — pop incoming task's callee-saved registers.
@@ -209,7 +209,7 @@ Cortex-M3 on `lm3s6965evb` implements **3 priority bits** (values `0x00`, `0x20`
 7. **MPU Stack Protection (`mpu.rs`)**:
    - `sched::start()` calls `arch::init_mpu()` (also safe if called earlier at boot). Verifies `MPU_TYPE.DREGION >= 2`, enables MPU with `PRIVDEFENA = 1` and `HFNMIENA = 0`, and enables `MemManage` in `SCB.SHCSR`.
    - Region 0 is a fixed 32-byte no-access guard (`AP = 0b000`) at `_msp_guard_start` below `_msp_stack_bottom` in `link.ld` (with an `ASSERT` that `.bss` does not reach it).
-   - Region 1 moves on `SVCall` and every `PendSV` (`context_switch`) to the incoming task's 32-byte-aligned `stack_base`, followed by `dsb` + `isb`.
+   - Region 1 moves on `SVCall` and every `PendSV` (`context_switch`) to the incoming task's 32-byte-aligned `stack_base`, followed by `dsb` (the exception return is the context synchronization event).
    - `context_switch` also verifies outgoing `SP` is in `[canary_addr + 4 .. stack_top]` and `STACK_CANARY` (`0xDEAD_BEEF`) is intact, catching large frames that jump over the 32-byte guard.
 
 8. **CPU Stats & Deadlock Detection (`sched.rs`)**:

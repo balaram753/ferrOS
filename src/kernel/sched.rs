@@ -651,6 +651,30 @@ pub fn start() -> ! {
     arch::start_first_task();
 }
 
+/// Out of line so the formatting code does not enlarge the stack frame that
+/// every `context_switch` has to set up.
+#[cold]
+#[inline(never)]
+fn report_stack_overflow(t: &Tcb, id: usize, sp: u32, canary: u32) -> ! {
+    arch::disable_mpu();
+    let guard_end = t.stack_base + config::MPU_GUARD_SIZE;
+    crate::println!("\nSTACK OVERFLOW: task {} (caught at context switch)", id);
+    crate::println!(
+        "  stack range: [{:#010x}..{:#010x}] (guard [{:#010x}..{:#010x}])",
+        guard_end,
+        t.stack_top,
+        t.stack_base,
+        guard_end
+    );
+    crate::println!(
+        "  SP: {:#010x}  canary: {:#010x} (expected {:#010x})",
+        sp,
+        canary,
+        STACK_CANARY
+    );
+    arch::exit_qemu(false);
+}
+
 /// Called by `PendSV_Handler`. Saves `outgoing_sp` and selects the next task.
 #[unsafe(no_mangle)]
 pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
@@ -662,29 +686,13 @@ pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
 
         // Verify outgoing SP is in bounds and stack canary is intact (catches
         // large stack frames that jump over the 32-byte MPU guard).
-        let guard_end = s.tasks[cur].stack_base + config::MPU_GUARD_SIZE;
         let min_sp = s.tasks[cur].canary_addr + 4;
         let max_sp = s.tasks[cur].stack_top;
         let sp_usize = outgoing_sp as usize;
         // SAFETY: `canary_addr` is valid SRAM inside task `cur`'s static stack.
         let canary = unsafe { (s.tasks[cur].canary_addr as *const u32).read_volatile() };
         if sp_usize < min_sp || sp_usize > max_sp || canary != STACK_CANARY {
-            arch::disable_mpu();
-            crate::println!("\nSTACK OVERFLOW: task {} (caught at context switch)", cur);
-            crate::println!(
-                "  stack range: [{:#010x}..{:#010x}] (guard [{:#010x}..{:#010x}])",
-                guard_end,
-                max_sp,
-                s.tasks[cur].stack_base,
-                guard_end
-            );
-            crate::println!(
-                "  SP: {:#010x}  canary: {:#010x} (expected {:#010x})",
-                outgoing_sp,
-                canary,
-                STACK_CANARY
-            );
-            arch::exit_qemu(false);
+            report_stack_overflow(&s.tasks[cur], cur, outgoing_sp, canary);
         }
 
         let now = now_cycles_in_crit(s);
@@ -835,20 +843,16 @@ pub(crate) fn assert_can_block() {
 
 /// Prepare to block the currently running task on `wq` inside an existing
 /// critical section, so checking a condition and joining `wq` are atomic.
+///
+/// Callers run `assert_can_block()` first, before their critical section.
 pub(crate) fn prepare_block_in_crit(
     cs: &crit::CritSec,
     wq: Option<*mut WaitQueue<{ config::MAX_TASKS }>>,
     deadline: Option<u32>,
 ) -> usize {
-    assert!(!arch::in_isr(), "cannot block/sleep inside an ISR");
-    assert!(
-        !cs.was_masked(),
-        "cannot block/sleep inside a critical section"
-    );
     // SAFETY: Protected by `CritSec`.
     let s = unsafe { SCHED.get_mut(cs) };
     let cur = s.current;
-    assert!(!s.tasks[cur].is_idle, "idle task cannot block/sleep");
     s.tasks[cur].blocked = true;
     s.tasks[cur].state = TaskState::Blocked;
     s.tasks[cur].wake_reason = None;
@@ -882,6 +886,7 @@ pub(crate) fn block_on_wait_queue(
     wq: Option<*mut WaitQueue<{ config::MAX_TASKS }>>,
     deadline: Option<u32>,
 ) -> WakeReason {
+    assert_can_block();
     let cur = crit::with_crit(|cs| prepare_block_in_crit(cs, wq, deadline));
     finish_block(cur)
 }

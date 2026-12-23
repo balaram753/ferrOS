@@ -103,6 +103,12 @@ impl<const CAP: usize> WaitQueue<CAP> {
         self.head
     }
 
+    /// Return the waiter after `id`. Read it before waking `id`.
+    #[inline]
+    pub fn next_of(&self, id: u8) -> Option<u8> {
+        self.next[id as usize]
+    }
+
     /// Return `true` if `id` is currently in this wait queue.
     #[inline]
     pub fn contains(&self, id: u8) -> bool {
@@ -111,6 +117,7 @@ impl<const CAP: usize> WaitQueue<CAP> {
 
     /// Collect all current waiter IDs in priority/FIFO order into `out` and
     /// return the count.
+    #[cfg(test)]
     pub fn snapshot(&self, out: &mut [u8; CAP]) -> usize {
         let mut count = 0;
         let mut cur = self.head;

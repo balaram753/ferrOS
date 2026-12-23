@@ -562,19 +562,19 @@ impl EventFlags {
             // no `&mut EventInner` aliases `e.waiters` while `wake_signaled_in_crit`
             // removes waiters from `e.waiters` via its raw pointer.
             let e_ptr = self.inner.as_ptr();
-            let mut snap = [0u8; config::MAX_TASKS];
-            let (current_flags, count) = unsafe {
+            let (current_flags, mut waiter) = unsafe {
                 (*e_ptr).flags |= bits;
-                let cf = (*e_ptr).flags;
-                let c = (*e_ptr).waiters.snapshot(&mut snap);
-                (cf, c)
+                ((*e_ptr).flags, (*e_ptr).waiters.peek())
             };
 
             let mut clear_mask = 0u32;
             let mut wake_res = WakeResult::WokenNoSwitch;
 
-            for &id in &snap[..count] {
+            while let Some(id) = waiter {
                 let idx = id as usize;
+                // SAFETY: Protected by `CritSec`. Waking `id` unlinks only `id`,
+                // so the waiter after it stays valid.
+                waiter = unsafe { (*e_ptr).waiters.next_of(id) };
                 // SAFETY: Protected by `CritSec`; disjoint fields from `waiters`.
                 let (mask, mode, clear) = unsafe {
                     (

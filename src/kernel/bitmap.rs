@@ -47,25 +47,30 @@ impl ReadyBitmap {
     }
 }
 
+/// Empty link. Plain `u8` links are half the size of `Option<u8>` and need no
+/// tag check on the context switch path.
+const NONE: u8 = u8::MAX;
+
 /// Intrusive O(1) per-priority FIFO ready lists backed by fixed arrays.
 pub struct ReadyLists<const CAP: usize, const PRIOS: usize> {
     bitmap: ReadyBitmap,
-    heads: [Option<u8>; PRIOS],
-    tails: [Option<u8>; PRIOS],
-    prev: [Option<u8>; CAP],
-    next: [Option<u8>; CAP],
-    in_prio: [Option<u8>; CAP],
+    heads: [u8; PRIOS],
+    tails: [u8; PRIOS],
+    prev: [u8; CAP],
+    next: [u8; CAP],
+    in_prio: [u8; CAP],
 }
 
 impl<const CAP: usize, const PRIOS: usize> ReadyLists<CAP, PRIOS> {
     pub const fn new() -> Self {
+        assert!(CAP <= NONE as usize && PRIOS <= 32);
         Self {
             bitmap: ReadyBitmap::new(),
-            heads: [None; PRIOS],
-            tails: [None; PRIOS],
-            prev: [None; CAP],
-            next: [None; CAP],
-            in_prio: [None; CAP],
+            heads: [NONE; PRIOS],
+            tails: [NONE; PRIOS],
+            prev: [NONE; CAP],
+            next: [NONE; CAP],
+            in_prio: [NONE; CAP],
         }
     }
 
@@ -74,18 +79,19 @@ impl<const CAP: usize, const PRIOS: usize> ReadyLists<CAP, PRIOS> {
         let idx = id as usize;
         let p = prio as usize;
         debug_assert!(idx < CAP && p < PRIOS);
-        debug_assert!(self.in_prio[idx].is_none(), "task already in a ready list");
+        debug_assert!(self.in_prio[idx] == NONE, "task already in a ready list");
 
-        self.prev[idx] = self.tails[p];
-        self.next[idx] = None;
-
-        match self.tails[p] {
-            Some(tail) => self.next[tail as usize] = Some(id),
-            None => self.heads[p] = Some(id),
+        let tail = self.tails[p];
+        self.prev[idx] = tail;
+        self.next[idx] = NONE;
+        if tail == NONE {
+            self.heads[p] = id;
+            self.bitmap.set(prio);
+        } else {
+            self.next[tail as usize] = id;
         }
-        self.tails[p] = Some(id);
-        self.in_prio[idx] = Some(prio);
-        self.bitmap.set(prio);
+        self.tails[p] = id;
+        self.in_prio[idx] = prio;
     }
 
     /// Prepend `id` to the front of priority `prio`'s FIFO list in O(1).
@@ -95,39 +101,40 @@ impl<const CAP: usize, const PRIOS: usize> ReadyLists<CAP, PRIOS> {
         let idx = id as usize;
         let p = prio as usize;
         debug_assert!(idx < CAP && p < PRIOS);
-        debug_assert!(self.in_prio[idx].is_none(), "task already in a ready list");
+        debug_assert!(self.in_prio[idx] == NONE, "task already in a ready list");
 
-        self.prev[idx] = None;
-        self.next[idx] = self.heads[p];
-
-        match self.heads[p] {
-            Some(head) => self.prev[head as usize] = Some(id),
-            None => self.tails[p] = Some(id),
+        let head = self.heads[p];
+        self.prev[idx] = NONE;
+        self.next[idx] = head;
+        if head == NONE {
+            self.tails[p] = id;
+            self.bitmap.set(prio);
+        } else {
+            self.prev[head as usize] = id;
         }
-        self.heads[p] = Some(id);
-        self.in_prio[idx] = Some(prio);
-        self.bitmap.set(prio);
+        self.heads[p] = id;
+        self.in_prio[idx] = prio;
     }
 
     /// Remove and return the front task of priority `prio`'s FIFO list in O(1).
     pub fn pop_front(&mut self, prio: u8) -> Option<u8> {
         let p = prio as usize;
         debug_assert!(p < PRIOS);
-        let head = self.heads[p]?;
+        let head = self.heads[p];
+        if head == NONE {
+            return None;
+        }
         let idx = head as usize;
 
         let nxt = self.next[idx];
         self.heads[p] = nxt;
-        match nxt {
-            Some(n) => self.prev[n as usize] = None,
-            None => {
-                self.tails[p] = None;
-                self.bitmap.clear(prio);
-            }
+        if nxt == NONE {
+            self.tails[p] = NONE;
+            self.bitmap.clear(prio);
+        } else {
+            self.prev[nxt as usize] = NONE;
         }
-        self.prev[idx] = None;
-        self.next[idx] = None;
-        self.in_prio[idx] = None;
+        self.in_prio[idx] = NONE;
         Some(head)
     }
 
@@ -135,30 +142,28 @@ impl<const CAP: usize, const PRIOS: usize> ReadyLists<CAP, PRIOS> {
     pub fn remove(&mut self, id: u8) -> bool {
         let idx = id as usize;
         debug_assert!(idx < CAP);
-        let Some(prio) = self.in_prio[idx] else {
+        let prio = self.in_prio[idx];
+        if prio == NONE {
             return false;
-        };
+        }
         let p = prio as usize;
 
         let prv = self.prev[idx];
         let nxt = self.next[idx];
-
-        match prv {
-            Some(pr) => self.next[pr as usize] = nxt,
-            None => self.heads[p] = nxt,
+        if prv == NONE {
+            self.heads[p] = nxt;
+        } else {
+            self.next[prv as usize] = nxt;
         }
-        match nxt {
-            Some(nx) => self.prev[nx as usize] = prv,
-            None => self.tails[p] = prv,
+        if nxt == NONE {
+            self.tails[p] = prv;
+        } else {
+            self.prev[nxt as usize] = prv;
         }
-
-        if self.heads[p].is_none() {
+        if self.heads[p] == NONE {
             self.bitmap.clear(prio);
         }
-
-        self.prev[idx] = None;
-        self.next[idx] = None;
-        self.in_prio[idx] = None;
+        self.in_prio[idx] = NONE;
         true
     }
 
@@ -171,7 +176,7 @@ impl<const CAP: usize, const PRIOS: usize> ReadyLists<CAP, PRIOS> {
     /// Return true if `id` is currently in any ready list.
     #[inline]
     pub fn contains(&self, id: u8) -> bool {
-        self.in_prio[id as usize].is_some()
+        self.in_prio[id as usize] != NONE
     }
 
     /// Return true if priority `prio`'s bitmap bit is set.

@@ -18,6 +18,9 @@ const MPU_CTRL_ENABLE_PRIVDEF: u32 = (1 << 2) | (1 << 0);
 /// `XN = 1` (bit 28), `AP = 0b000` (no access, bits 26:24), `SIZE = 4` (32B, bits 5:1), `ENABLE = 1`.
 const RASR_GUARD_32B: u32 = (1 << 28) | (4 << 1) | 1;
 
+/// `VALID` (bit 4): take the region number from `RBAR[3:0]` instead of `MPU_RNR`.
+const RBAR_VALID: u32 = 1 << 4;
+
 unsafe extern "C" {
     static _msp_guard_start: u8;
     static _msp_stack_bottom: u8;
@@ -66,10 +69,11 @@ pub fn init() {
         MPU_RBAR.write_volatile((msp_guard as u32) & !0x1F);
         MPU_RASR.write_volatile(RASR_GUARD_32B);
 
-        // Region 1: disabled until first task is scheduled
+        // Region 1: parked on the MSP guard until the first task is scheduled,
+        // so `set_task_guard` only has to move its base address.
         MPU_RNR.write_volatile(1);
-        MPU_RBAR.write_volatile(0);
-        MPU_RASR.write_volatile(0);
+        MPU_RBAR.write_volatile((msp_guard as u32) & !0x1F);
+        MPU_RASR.write_volatile(RASR_GUARD_32B);
 
         MPU_CTRL.write_volatile(MPU_CTRL_ENABLE_PRIVDEF);
         mpu_barrier();
@@ -84,12 +88,12 @@ pub fn init() {
 #[inline]
 pub fn set_task_guard(guard_addr: usize) {
     // SAFETY: Region 1 is dedicated to the running task's stack guard and
-    // updated only from handler mode on MSP (`SVCall` / `PendSV`).
+    // updated only from handler mode on MSP (`SVCall` / `PendSV`). `RBAR.VALID`
+    // selects the region in the same write. The exception return that follows
+    // is the context synchronization event, so no `isb` is needed.
     unsafe {
-        MPU_RNR.write_volatile(1);
-        MPU_RBAR.write_volatile((guard_addr as u32) & !0x1F);
-        MPU_RASR.write_volatile(RASR_GUARD_32B);
-        mpu_barrier();
+        MPU_RBAR.write_volatile((guard_addr as u32) & !0x1F | RBAR_VALID | 1);
+        core::arch::asm!("dsb", options(nostack));
     }
 }
 
