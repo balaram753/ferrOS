@@ -2194,10 +2194,6 @@ mod stage5b_tests {
         let contended = (M1.contended_count() - c1_before)
             + (M2.contended_count() - c2_before)
             + (M3.contended_count() - c3_before);
-        println!(
-            "Test 8 (contended stress: M1={}, M2={}, M3={}, blocked_locks={}): PASS",
-            m1_val, m2_val, m3_val, contended
-        );
         assert_eq!(m1_val, 1050, "M1 race corruption detected!");
         assert_eq!(m2_val, 1050, "M2 race corruption detected!");
         assert_eq!(m3_val, 1050, "M3 race corruption detected!");
@@ -2206,6 +2202,10 @@ mod stage5b_tests {
             assert_eq!(sched::task_priority(id), base);
             assert_eq!(sched::task_base_priority(id), base);
         }
+        println!(
+            "Test 8 (contended stress: M1={}, M2={}, M3={}, blocked_locks={}): PASS",
+            m1_val, m2_val, m3_val, contended
+        );
 
         arch::stop_systick();
         println!("Stage 5B (Mutex with Priority Inheritance): PASS");
@@ -2377,14 +2377,45 @@ mod stage6_tests {
         }
     }
 
+    static BETWEEN_HITS: AtomicU32 = AtomicU32::new(0);
+    static WAS_BETWEEN: AtomicU32 = AtomicU32::new(0);
+    static SWEEP_DELAY: AtomicU32 = AtomicU32::new(0);
+    static SWEEP_BEFORE_SLEEP: AtomicU32 = AtomicU32::new(0);
+    static SWEEP_AFTER_SLEEP: AtomicU32 = AtomicU32::new(0);
+
     fn timer0_cancel_isr() {
         let h = crit::with_crit(|cs| unsafe { *CANCEL_HANDLE.get_mut(cs) });
         if let Some(handle) = h {
+            if timer::is_pending_run(handle) {
+                WAS_BETWEEN.store(1, Ordering::Release);
+                BETWEEN_HITS.fetch_add(1, Ordering::AcqRel);
+            }
             let _ = timer::stop_from_isr(handle);
         }
     }
 
+    fn timer0_reset_cancel_isr() {
+        let h = crit::with_crit(|cs| unsafe { *CANCEL_HANDLE.get_mut(cs) });
+        if let Some(handle) = h {
+            if timer::is_pending_run(handle) {
+                WAS_BETWEEN.store(1, Ordering::Release);
+                BETWEEN_HITS.fetch_add(1, Ordering::AcqRel);
+            }
+            let _ = timer::reset_from_isr(handle);
+        }
+    }
+
+    fn arm_sweep_cb(_h: TimerHandle, _arg: usize) {
+        let d = SWEEP_DELAY.load(Ordering::Acquire);
+        arch::arm_timer0_oneshot(d);
+    }
+
     fn timer0_sweep_start_isr() {
+        if timer::is_task_sleeping() {
+            SWEEP_AFTER_SLEEP.fetch_add(1, Ordering::AcqRel);
+        } else {
+            SWEEP_BEFORE_SLEEP.fetch_add(1, Ordering::AcqRel);
+        }
         let h = crit::with_crit(|cs| unsafe { *SWEEP_HANDLE.get_mut(cs) });
         if let Some(handle) = h {
             let _ = timer::start_from_isr(handle);
@@ -2395,6 +2426,10 @@ mod stage6_tests {
         let reload = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) - 1;
         arch::init_systick(reload);
 
+        // Initialize timers AFTER scheduler has started (must be safe!)
+        timer::init();
+        timer::init(); // idempotent
+
         #[cfg(feature = "test-timer-block-cb")]
         {
             let h = timer::create(2, TimerMode::OneShot, blocking_cb, 0).unwrap();
@@ -2402,7 +2437,7 @@ mod stage6_tests {
             sched::sleep(10);
         }
 
-        // Test 2: One-shot fires exactly once and is never early
+        // One-shot fires exactly once and is never early
         CB_COUNT.store(0, Ordering::Release);
         let h1 = timer::create(10, TimerMode::OneShot, oneshot_cb, 0).unwrap();
         let t0 = sched::tick_count();
@@ -2485,31 +2520,76 @@ mod stage6_tests {
         assert_eq!(CB_COUNT.load(Ordering::Acquire), 1);
         timer::delete(h6).unwrap();
 
-        // Stop after expiry (between pop_due and cb!) using Timer0A
-        CANCEL_RAN.store(0, Ordering::Release);
+        // Stop after expiry (1-cycle sweep between pop_due and cb!)
         let hc = timer::create(3, TimerMode::OneShot, cancel_cb, 0).unwrap();
         crit::with_crit(|cs| unsafe { *CANCEL_HANDLE.get_mut(cs) = Some(hc) });
         arch::init_timer0(timer0_cancel_isr);
         let me = sched::current_task();
         sched::set_priority(me, 1); // higher than timer_task (prio 2)
-        let exp = sched::tick_count().wrapping_add(4);
-        timer::start(hc).unwrap();
-        while time::tick_lt(sched::tick_count(), exp) {
-            core::hint::spin_loop();
+        BETWEEN_HITS.store(0, Ordering::Release);
+        for d in 1..=200u32 {
+            let _ = timer::stop(hc);
+            CANCEL_RAN.store(0, Ordering::Release);
+            WAS_BETWEEN.store(0, Ordering::Release);
+            let exp = sched::tick_count().wrapping_add(4);
+            timer::start(hc).unwrap();
+            while time::tick_lt(sched::tick_count(), exp) {
+                core::hint::spin_loop();
+            }
+            arch::arm_timer0_oneshot(d);
+            sched::set_priority(me, 10);
+            sched::sleep(2);
+            sched::set_priority(me, 1);
+            if WAS_BETWEEN.load(Ordering::Acquire) != 0 {
+                assert_eq!(
+                    CANCEL_RAN.load(Ordering::Acquire),
+                    0,
+                    "Test 6 failed at d={}: cancelled expired timer callback ran!",
+                    d
+                );
+            } else if CANCEL_RAN.load(Ordering::Acquire) != 0 {
+                // Sweep has reached past `should_run` (callback already started).
+                break;
+            }
         }
-        // `hc` is now expired (`now >= exp`). Arm Timer0A to fire right as
-        // timer_task (prio 2) pops `hc` and enters Step::Run before `cb`!
-        arch::arm_timer0_oneshot(35);
-        sched::set_priority(me, 10);
-        sched::sleep(2);
-        sched::set_priority(me, 1);
-        assert_eq!(
-            CANCEL_RAN.load(Ordering::Acquire),
-            0,
-            "Test 6 failed: cancelled expired timer callback ran!"
-        );
+        let stop_between = BETWEEN_HITS.load(Ordering::Acquire);
+        assert!(stop_between > 0, "stop sweep never hit between pop_due and cb");
+
+        // Reset after expiry (1-cycle sweep): must cancel old run and never fire early
+        arch::init_timer0(timer0_reset_cancel_isr);
+        BETWEEN_HITS.store(0, Ordering::Release);
+        for d in 1..=200u32 {
+            let _ = timer::stop(hc);
+            CANCEL_RAN.store(0, Ordering::Release);
+            WAS_BETWEEN.store(0, Ordering::Release);
+            let exp2 = sched::tick_count().wrapping_add(4);
+            timer::start(hc).unwrap();
+            while time::tick_lt(sched::tick_count(), exp2) {
+                core::hint::spin_loop();
+            }
+            arch::arm_timer0_oneshot(d);
+            sched::set_priority(me, 10);
+            sched::sleep(1); // new deadline is 3+1=4 ticks away; old run must NOT fire!
+            sched::set_priority(me, 1);
+            if WAS_BETWEEN.load(Ordering::Acquire) != 0 {
+                assert_eq!(
+                    CANCEL_RAN.load(Ordering::Acquire),
+                    0,
+                    "Test 6 failed at d={}: reset expired timer ran old callback!",
+                    d
+                );
+            } else if CANCEL_RAN.load(Ordering::Acquire) != 0 {
+                // Sweep has reached past `should_run` (callback already started).
+                break;
+            }
+        }
+        let reset_between = BETWEEN_HITS.load(Ordering::Acquire);
+        assert!(reset_between > 0, "reset sweep never hit between pop_due and cb");
         timer::delete(hc).unwrap();
-        println!("Test 6 (stop/reset/change_period & stop-after-expiry): PASS");
+        println!(
+            "Test 6 (stop/reset/change_period, stop_between={}, reset_between={}): PASS",
+            stop_between, reset_between
+        );
 
         // Test 7: Callback restarts, stops, and deletes its own timer
         SELF_STAGE.store(0, Ordering::Release);
@@ -2538,7 +2618,28 @@ mod stage6_tests {
         let l = LAST_TICK.load(Ordering::Acquire);
         assert_eq!((l.wrapping_sub(f)) % 2, 0, "schedule phase drifted");
         timer::delete(h_slow).unwrap();
-        println!("Test 8 (slow callback missed={} expiries, phase preserved): PASS", missed);
+
+        // Also test 10,000 missed expiries (O(1) division catch-up)
+        timer::reset_missed_expiries();
+        CB_COUNT.store(0, Ordering::Release);
+        let h_10k = timer::create(1, TimerMode::Periodic, oneshot_cb, 0).unwrap();
+        let t_now = sched::tick_count();
+        timer::start(h_10k).unwrap();
+        sched::sleep(2); // fires once
+        crit::with_crit(|_| {
+            // Jump tick counter ahead by 10,000 ticks
+            sched::set_tick_count(sched::tick_count().wrapping_add(10_000));
+        });
+        sched::sleep(2);
+        timer::stop(h_10k).unwrap();
+        timer::delete(h_10k).unwrap();
+        let missed_10k = timer::missed_expiries();
+        let _ = t_now;
+        assert!(missed_10k >= 9_999, "10k catch-up failed: {}", missed_10k);
+        println!(
+            "Test 8 (slow callback missed={}, 10k catch-up missed={}): PASS",
+            missed, missed_10k
+        );
 
         // Test 9: Start, stop, reset from ISR + 1-cycle sweep against timer task sleep
         CB_COUNT.store(0, Ordering::Release);
@@ -2565,18 +2666,30 @@ mod stage6_tests {
         assert_eq!(CB_COUNT.load(Ordering::Acquire), 0);
         timer::delete(hi).unwrap();
 
-        // 1-cycle sweep of start_from_isr against timer_task going to sleep
+        // 1-cycle sweep: arm Timer0A from INSIDE a timer callback (`arm_sweep_cb`),
+        // so the interrupt lands while timer_task is on its way to sleep!
+        let h_arm = timer::create(1, TimerMode::OneShot, arm_sweep_cb, 0).unwrap();
         let h_sw = timer::create(1, TimerMode::OneShot, sweep_cb, 0).unwrap();
         crit::with_crit(|cs| unsafe { *SWEEP_HANDLE.get_mut(cs) = Some(h_sw) });
         arch::init_timer0(timer0_sweep_start_isr);
-        for d in 1..=60u32 {
+        SWEEP_BEFORE_SLEEP.store(0, Ordering::Release);
+        SWEEP_AFTER_SLEEP.store(0, Ordering::Release);
+        for d in 1..=250u32 {
             SWEEP_FIRED.store(0, Ordering::Release);
-            arch::arm_timer0_oneshot(d);
-            sched::sleep(4);
+            SWEEP_DELAY.store(d, Ordering::Release);
+            timer::start(h_arm).unwrap();
+            sched::sleep(5);
             assert_eq!(SWEEP_FIRED.load(Ordering::Acquire), 1, "missed timer start at d={}", d);
         }
+        let before_sl = SWEEP_BEFORE_SLEEP.load(Ordering::Acquire);
+        let after_sl = SWEEP_AFTER_SLEEP.load(Ordering::Acquire);
+        assert!(before_sl > 0 && after_sl > 0, "sweep did not hit both before ({}) and after ({}) sleep", before_sl, after_sl);
+        timer::delete(h_arm).unwrap();
         timer::delete(h_sw).unwrap();
-        println!("Test 9 (ISR start/stop/reset + 1-cycle sleep sweep): PASS");
+        println!(
+            "Test 9 (ISR start/stop/reset & sweep before={}, after={}): PASS",
+            before_sl, after_sl
+        );
 
         // Test 10: Pool full + old handle after slot reuse
         let mut pool: [Option<TimerHandle>; config::MAX_TIMERS] = [None; config::MAX_TIMERS];
@@ -2620,7 +2733,8 @@ mod stage6_tests {
     }
 
     pub fn run() -> ! {
-        timer::init();
+        // Note: timer::init() is intentionally called inside `supervisor_task`
+        // AFTER `sched::start()` to verify post-start initialization is safe.
         let _sup = sched::create_task(STACK_SUP.take(), supervisor_task, 0, 1);
         sched::start();
     }

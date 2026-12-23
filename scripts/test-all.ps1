@@ -187,10 +187,10 @@ foreach ($profile in @("dev", "release")) {
         "Test 3 (periodic 1000 expiries,",
         "Test 4 (same-tick timers run in FIFO order [A,B,C]): PASS",
         "Test 5 (starting sooner timer wakes timer task early): PASS",
-        "Test 6 (stop/reset/change_period & stop-after-expiry): PASS",
+        "Test 6 (stop/reset/change_period, stop_between=",
         "Test 7 (callback restarts/stops/deletes own timer): PASS",
         "Test 8 (slow callback missed=",
-        "Test 9 (ISR start/stop/reset + 1-cycle sleep sweep): PASS",
+        "Test 9 (ISR start/stop/reset & sweep before=",
         "Test 10 (pool full & stale handle rejected): PASS",
         "Test 11 (timers across u32::MAX wrap): PASS",
         "Stage 6 (software timers): PASS"

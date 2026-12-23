@@ -904,6 +904,12 @@ pub fn task_slice_remaining(id: usize) -> u32 {
     })
 }
 
+/// Return current running task ID inside an existing critical section.
+pub(crate) fn current_task_in_crit(cs: &crit::CritSec) -> usize {
+    // SAFETY: Protected by `CritSec`.
+    unsafe { SCHED.get_mut(cs).current }
+}
+
 /// Return current running task ID.
 pub fn current_task() -> usize {
     crit::with_crit(|cs| {

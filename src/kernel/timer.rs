@@ -18,7 +18,12 @@ use crate::config;
 use crate::kernel::crit::{self, SyncCell};
 use crate::kernel::sched::{self, WakeResult};
 use crate::kernel::task::StaticStack;
-use crate::kernel::time::{self, MAX_DELAY_TICKS};
+use crate::kernel::time;
+
+/// Maximum allowed software timer period (`2^30` ticks).
+/// Keeping periods <= 2^30 ensures overdue timers and max-period timers
+/// remain unambiguously comparable under 32-bit wrap-safe arithmetic (< 2^31).
+pub const MAX_TIMER_PERIOD: u32 = 1 << 30;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TimerMode {
@@ -252,11 +257,33 @@ pub fn reset_missed_expiries() {
 }
 
 fn validate_period(period: u32) -> Result<(), TimerError> {
-    if period == 0 || period > MAX_DELAY_TICKS - 1 {
+    if period == 0 || period > MAX_TIMER_PERIOD {
         Err(TimerError::InvalidPeriod)
     } else {
         Ok(())
     }
+}
+
+/// Return `true` if timer `h` is currently pending callback execution (`pop_due`
+/// has popped it and `cb` has not started yet).
+pub fn is_pending_run(h: TimerHandle) -> bool {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let tm = unsafe { TIMERS.get_mut(cs) };
+        let idx = h.index as usize;
+        idx < config::MAX_TIMERS
+            && tm.slots[idx].allocated
+            && tm.slots[idx].generation == h.generation
+            && tm.slots[idx].pending_run
+    })
+}
+
+/// Return `true` if the timer service task is currently blocked waiting for an expiry.
+pub fn is_task_sleeping() -> bool {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { TIMERS.get_mut(cs).task_sleeping }
+    })
 }
 
 /// Create a new timer in the static pool (initially stopped).
@@ -311,6 +338,7 @@ fn start_or_reset_inner(h: TimerHandle) -> Result<WakeResult, TimerError> {
         // +1 ensures a one-shot timer never fires early even right before a tick edge.
         let exp = now.wrapping_add(tm.slots[idx].period + 1);
         tm.slots[idx].active = true;
+        tm.slots[idx].pending_run = false;
         tm.slots[idx].expiry = exp;
         tm.list.insert(h.index, exp);
 
@@ -442,12 +470,15 @@ extern "C" fn timer_task_entry(_arg: usize) -> ! {
                 let arg = s.arg;
 
                 if s.mode == TimerMode::Periodic {
-                    // Advance on the original schedule (`exp + period`) without drift.
+                    // Advance on the original schedule (`exp + period`) in O(1)
+                    // without a loop, so interrupt-off time is constant.
                     let mut next_exp = exp.wrapping_add(s.period);
-                    while time::tick_le(next_exp, now) {
-                        tm.missed_expiries += 1;
-                        MISSED_COUNT.fetch_add(1, Ordering::Relaxed);
-                        next_exp = next_exp.wrapping_add(s.period);
+                    if time::tick_le(next_exp, now) {
+                        let behind = now.wrapping_sub(next_exp);
+                        let skipped = (behind / s.period) + 1;
+                        tm.missed_expiries += skipped;
+                        MISSED_COUNT.fetch_add(skipped, Ordering::Relaxed);
+                        next_exp = next_exp.wrapping_add(skipped.wrapping_mul(s.period));
                     }
                     s.expiry = next_exp;
                     tm.list.insert(slot_u8, next_exp);
@@ -463,8 +494,9 @@ extern "C" fn timer_task_entry(_arg: usize) -> ! {
                     arg,
                 }
             } else {
-                // Check next expiry and block in ONE critical section so a
-                // concurrent `start()` cannot be missed.
+                // Record our own task ID right before blocking so `init()` is
+                // safe even if called after `sched::start()`.
+                tm.task_id = sched::current_task_in_crit(cs);
                 let next_exp = tm.list.peek_expiry();
                 tm.task_sleeping = true;
                 let cur = sched::prepare_block_in_crit(cs, None, next_exp);
@@ -512,6 +544,19 @@ extern "C" fn timer_task_entry(_arg: usize) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overdue_and_max_period_ordering() {
+        let mut tl: TimerList<4> = TimerList::new();
+        let now = 1000u32;
+        let overdue = now.wrapping_sub(50);
+        let max_fut = now.wrapping_add(MAX_TIMER_PERIOD);
+        tl.insert(0, max_fut);
+        tl.insert(1, overdue);
+        assert_eq!(tl.pop_due(now), Some((1, overdue)));
+        assert_eq!(tl.pop_due(now), None);
+        assert_eq!(tl.peek_expiry(), Some(max_fut));
+    }
 
     #[test]
     fn randomized_timer_list_across_wrap() {
