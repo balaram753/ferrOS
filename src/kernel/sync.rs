@@ -4,7 +4,7 @@ use core::mem::MaybeUninit;
 
 use crate::config;
 use crate::kernel::crit::{self, SyncCell};
-use crate::kernel::sched::{self, WakeReason};
+use crate::kernel::sched::{self, WakeReason, WakeResult};
 use crate::kernel::time::{self, MAX_DELAY_TICKS};
 use crate::kernel::wait::WaitQueue;
 
@@ -108,26 +108,27 @@ impl Semaphore {
         }
     }
 
-    fn give_inner(&self) -> Result<bool, SyncError> {
+    fn give_inner(&self) -> Result<WakeResult, SyncError> {
         crit::with_crit(|cs| {
             // SAFETY: Protected by `CritSec`.
             let s = unsafe { self.inner.get_mut(cs) };
             if let Some(waiter) = s.waiters.pop_front() {
                 // Direct handoff to highest-priority waiter; do not increment `count`.
-                let preempt = sched::wake_signaled_in_crit(cs, waiter as usize);
-                return Ok(preempt);
+                let res = sched::wake_signaled_in_crit(cs, waiter as usize);
+                debug_assert_ne!(res, WakeResult::AlreadyWoken);
+                return Ok(res);
             }
             if s.count >= s.max {
                 return Err(SyncError::Full);
             }
             s.count += 1;
-            Ok(false)
+            Ok(WakeResult::WokenNoSwitch)
         })
     }
 
     pub fn give(&self) -> Result<(), SyncError> {
-        let preempt = self.give_inner()?;
-        sched::maybe_preempt(preempt);
+        let res = self.give_inner()?;
+        sched::maybe_preempt(res);
         Ok(())
     }
 
@@ -177,7 +178,7 @@ impl<T: Send, const N: usize> Queue<T, N> {
         }
     }
 
-    fn push_and_wake(&self, item: T) -> Result<bool, T> {
+    fn push_and_wake(&self, item: T) -> Result<WakeResult, T> {
         crit::with_crit(|cs| {
             // SAFETY: Protected by `CritSec`.
             let q = unsafe { self.inner.get_mut(cs) };
@@ -189,16 +190,18 @@ impl<T: Send, const N: usize> Queue<T, N> {
             q.tail = (tail + 1) % N;
             q.len += 1;
 
-            let preempt = if let Some(waiter) = q.recv_waiters.pop_front() {
-                sched::wake_signaled_in_crit(cs, waiter as usize)
+            let res = if let Some(waiter) = q.recv_waiters.pop_front() {
+                let r = sched::wake_signaled_in_crit(cs, waiter as usize);
+                debug_assert_ne!(r, WakeResult::AlreadyWoken);
+                r
             } else {
-                false
+                WakeResult::WokenNoSwitch
             };
-            Ok(preempt)
+            Ok(res)
         })
     }
 
-    fn pop_and_wake(&self) -> Option<(T, bool)> {
+    fn pop_and_wake(&self) -> Option<(T, WakeResult)> {
         crit::with_crit(|cs| {
             // SAFETY: Protected by `CritSec`.
             let q = unsafe { self.inner.get_mut(cs) };
@@ -211,12 +214,14 @@ impl<T: Send, const N: usize> Queue<T, N> {
             q.head = (head + 1) % N;
             q.len -= 1;
 
-            let preempt = if let Some(waiter) = q.send_waiters.pop_front() {
-                sched::wake_signaled_in_crit(cs, waiter as usize)
+            let res = if let Some(waiter) = q.send_waiters.pop_front() {
+                let r = sched::wake_signaled_in_crit(cs, waiter as usize);
+                debug_assert_ne!(r, WakeResult::AlreadyWoken);
+                r
             } else {
-                false
+                WakeResult::WokenNoSwitch
             };
-            Some((item, preempt))
+            Some((item, res))
         })
     }
 
@@ -259,12 +264,14 @@ impl<T: Send, const N: usize> Queue<T, N> {
                     q.buf[tail].write(item);
                     q.tail = (tail + 1) % N;
                     q.len += 1;
-                    let preempt = if let Some(w) = q.recv_waiters.pop_front() {
-                        sched::wake_signaled_in_crit(cs, w as usize)
+                    let res = if let Some(w) = q.recv_waiters.pop_front() {
+                        let r = sched::wake_signaled_in_crit(cs, w as usize);
+                        debug_assert_ne!(r, WakeResult::AlreadyWoken);
+                        r
                     } else {
-                        false
+                        WakeResult::WokenNoSwitch
                     };
-                    Ok(preempt)
+                    Ok(res)
                 } else {
                     Err((item, &raw mut q.send_waiters))
                 }
@@ -331,12 +338,14 @@ impl<T: Send, const N: usize> Queue<T, N> {
                     let item = unsafe { q.buf[head].assume_init_read() };
                     q.head = (head + 1) % N;
                     q.len -= 1;
-                    let preempt = if let Some(w) = q.send_waiters.pop_front() {
-                        sched::wake_signaled_in_crit(cs, w as usize)
+                    let res = if let Some(w) = q.send_waiters.pop_front() {
+                        let r = sched::wake_signaled_in_crit(cs, w as usize);
+                        debug_assert_ne!(r, WakeResult::AlreadyWoken);
+                        r
                     } else {
-                        false
+                        WakeResult::WokenNoSwitch
                     };
-                    Ok((item, preempt))
+                    Ok((item, res))
                 } else {
                     Err(&raw mut q.recv_waiters)
                 }
@@ -511,7 +520,7 @@ impl EventFlags {
         }
     }
 
-    fn set_inner(&self, bits: u32) -> (u32, bool) {
+    fn set_inner(&self, bits: u32) -> (u32, WakeResult) {
         crit::with_crit(|cs| {
             // SAFETY: Protected by `CritSec`.
             let e = unsafe { self.inner.get_mut(cs) };
@@ -521,7 +530,7 @@ impl EventFlags {
             let mut snap = [0u8; config::MAX_TASKS];
             let count = e.waiters.snapshot(&mut snap);
             let mut clear_mask = 0u32;
-            let mut need_preempt = false;
+            let mut wake_res = WakeResult::WokenNoSwitch;
 
             for &id in &snap[..count] {
                 let idx = id as usize;
@@ -531,15 +540,17 @@ impl EventFlags {
                     if e.wait_clear[idx] {
                         clear_mask |= mask;
                     }
-                    if sched::wake_signaled_in_crit(cs, idx) {
-                        need_preempt = true;
+                    let r = sched::wake_signaled_in_crit(cs, idx);
+                    debug_assert_ne!(r, WakeResult::AlreadyWoken);
+                    if r == WakeResult::WokenPreempt {
+                        wake_res = WakeResult::WokenPreempt;
                     }
                 }
             }
 
             // Clear flags only AFTER all waiters have been checked.
             e.flags &= !clear_mask;
-            (e.flags, need_preempt)
+            (e.flags, wake_res)
         })
     }
 

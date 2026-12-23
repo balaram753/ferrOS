@@ -1025,12 +1025,15 @@ mod stage5a_tests {
     static SEM_TO: Semaphore = Semaphore::new(0, 1);
     static SEM_RACE: Semaphore = Semaphore::new(0, 1);
     static SEM_ISR: Semaphore = Semaphore::new(0, 1);
+    static SEM_SUSP: Semaphore = Semaphore::new(0, 1);
 
     static Q_STRESS: Queue<u32, 4> = Queue::new();
     static Q_ISR: Queue<u32, 2> = Queue::new();
+    static Q_SUSP: Queue<u32, 2> = Queue::new();
 
     static EV_TEST: EventFlags = EventFlags::new();
     static EV_ISR: EventFlags = EventFlags::new();
+    static EV_SUSP: EventFlags = EventFlags::new();
 
     struct OrderBuf {
         buf: [u8; 16],
@@ -1139,6 +1142,20 @@ mod stage5a_tests {
                     let f = EV_ISR.wait(0x04, WaitMode::Any, true).unwrap();
                     assert_eq!(f & 0x04, 0x04);
                     order_push(b'E');
+                }
+                10 => {
+                    let _ = SEM_SUSP.take();
+                    order_push(b'S');
+                    let v = Q_SUSP.recv().unwrap();
+                    assert_eq!(v, 42);
+                    order_push(b'Q');
+                    let _ = EV_SUSP.wait(0x01, WaitMode::Any, true).unwrap();
+                    order_push(b'E');
+                }
+                11 => {
+                    let res = SEM_SUSP.take_timeout(5);
+                    assert_eq!(res, Err(SyncError::Timeout));
+                    order_push(b'T');
                 }
                 _ => {}
             }
@@ -1263,6 +1280,38 @@ mod stage5a_tests {
         let (a, b, c, d, e) = get_ids();
         let reload = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) - 1;
         arch::init_systick(reload);
+
+        #[cfg(feature = "test-suspend-crit")]
+        {
+            let me = sched::current_task();
+            crit::with_crit(|_| {
+                sched::suspend(me);
+            });
+            loop {
+                arch::wfi();
+            }
+        }
+
+        // Measure QEMU clock speed: 3,125,000 * 2 instr = 6,250,000 instructions
+        // (= 200 ms at -icount shift=5, 32 ns/instr).
+        let clk_t0 = sched::tick_count();
+        let mut iters: u32 = 3_125_000;
+        // SAFETY: Tight register-only countdown loop with known instruction count.
+        unsafe {
+            core::arch::asm!(
+                "1:",
+                "subs {0}, #1",
+                "bne 1b",
+                inout(reg) iters,
+                options(nomem, nostack),
+            );
+        }
+        let _ = iters;
+        let clk_ticks = sched::tick_count().wrapping_sub(clk_t0);
+        println!(
+            "Clock measurement: 6,250,000 instrs = {} ticks (reload={})",
+            clk_ticks, reload
+        );
 
         // Test 2: Waiters wake in priority order, FIFO between equals
         TEST_MODE.store(2, Ordering::Release);
@@ -1430,6 +1479,52 @@ mod stage5a_tests {
         arch::pend_irq0();
         assert!(order_eq(b"SQE"));
         println!("Test 9 (ISR give/send/set wakes high task): PASS");
+
+        // Test 11 (Bug 2): suspend while waiting with timeout -> timeout passes -> give()
+        TEST_MODE.store(11, Ordering::Release);
+        order_clear();
+        sched::set_priority(a, 1);
+        sched::resume(a);
+        sched::sleep(1); // `a` blocks on SEM_SUSP with timeout 5
+        sched::suspend(a);
+        sched::sleep(10); // timeout passes while suspended
+        SEM_SUSP.give().unwrap(); // must NOT be stolen by already-timed-out `a`!
+        assert_eq!(
+            SEM_SUSP.try_take(),
+            Ok(()),
+            "Bug 2: token lost to suspended task whose timeout already passed!"
+        );
+        sched::resume(a);
+        assert!(order_eq(b"T"));
+        println!("Test 11 (suspended timeout + give does not lose token): PASS");
+
+        // Test 10 (Bug 1): suspend + resume while waiting forever on Sem, Queue, EventFlags
+        TEST_MODE.store(10, Ordering::Release);
+        order_clear();
+        sched::set_priority(a, 1);
+        sched::resume(a);
+        sched::sleep(1); // `a` blocks forever on SEM_SUSP
+        sched::suspend(a);
+        sched::resume(a);
+        sched::sleep(1);
+        assert!(order_eq(b""), "Bug 1a: task woke from SEM_SUSP on resume without signal!");
+        SEM_SUSP.give().unwrap();
+        assert!(order_eq(b"S")); // `a` now blocks forever on Q_SUSP
+
+        sched::suspend(a);
+        sched::resume(a);
+        sched::sleep(1);
+        assert!(order_eq(b"S"), "Bug 1b: task woke from Q_SUSP on resume without send!");
+        Q_SUSP.send(42).unwrap();
+        assert!(order_eq(b"SQ")); // `a` now blocks forever on EV_SUSP
+
+        sched::suspend(a);
+        sched::resume(a);
+        sched::sleep(1);
+        assert!(order_eq(b"SQ"), "Bug 1c: task woke from EV_SUSP on resume without set!");
+        EV_SUSP.set(0x01);
+        assert!(order_eq(b"SQE"));
+        println!("Test 10 (suspend+resume on forever Sem/Queue/Event): PASS");
 
         arch::stop_systick();
         println!("Stage 5A (WaitQueue, Semaphore, Queue, EventFlags): PASS");

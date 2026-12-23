@@ -15,6 +15,7 @@ test-bss-poison = []
 test-sleep-isr = []
 test-sleep-crit = []
 test-sleep-idle = []
+test-suspend-crit = []
 
 [lib]
 name = "ferros"

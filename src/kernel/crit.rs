@@ -20,6 +20,12 @@ impl CritSec {
             prev_primask: arch::irq_save_disable(),
         }
     }
+
+    /// Return `true` if interrupts were already masked before entering this `CritSec`.
+    #[inline]
+    pub fn was_masked(&self) -> bool {
+        (self.prev_primask & 1) != 0
+    }
 }
 
 impl Drop for CritSec {

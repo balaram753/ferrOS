@@ -28,6 +28,15 @@ pub enum WakeReason {
     Timeout,
 }
 
+/// Result of `wake_task_locked`, distinguishing an already-woken race from
+/// a successful wake that did or did not trigger preemption.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum WakeResult {
+    AlreadyWoken,
+    WokenNoSwitch,
+    WokenPreempt,
+}
+
 #[derive(Copy, Clone)]
 struct WaitQueueRef(*mut WaitQueue<{ config::MAX_TASKS }>);
 
@@ -42,6 +51,8 @@ struct Tcb {
     prio: u8,
     slice_remaining: u32,
     is_idle: bool,
+    blocked: bool,
+    suspended: bool,
     wake_reason: Option<WakeReason>,
     waiting_on: Option<WaitQueueRef>,
     stack_top: usize,
@@ -57,6 +68,8 @@ impl Tcb {
             prio: (config::MAX_PRIORITIES - 1) as u8,
             slice_remaining: config::TIME_SLICE_TICKS,
             is_idle: false,
+            blocked: false,
+            suspended: false,
             wake_reason: None,
             waiting_on: None,
             stack_top: 0,
@@ -186,6 +199,8 @@ fn create_task_internal<const N: usize>(
             prio,
             slice_remaining: config::TIME_SLICE_TICKS,
             is_idle,
+            blocked: false,
+            suspended,
             wake_reason: None,
             waiting_on: None,
             stack_top: top,
@@ -258,6 +273,8 @@ pub extern "C" fn task_exit_handler() -> ! {
             // SAFETY: Protected by `CritSec`; `wq` outlives blocked waiters.
             unsafe { (*wq.0).remove(cur as u8) };
         }
+        s.tasks[cur].blocked = false;
+        s.tasks[cur].suspended = false;
         s.tasks[cur].state = TaskState::Terminated;
         s.exited_count += 1;
         arch::pend_context_switch();
@@ -284,14 +301,29 @@ pub fn yield_now() {
     sync_barrier();
 }
 
-/// Suspend task `id`. Panics if `id` is the idle task.
-/// Suspending a sleeping/blocked task keeps its deadline in the delay list.
+/// Suspend task `id`. Panics if `id` is the idle task, or if suspending the
+/// currently running task from an ISR or critical section.
+///
+/// Tracks `suspended` separately from `blocked` so a suspended waiting task
+/// remains blocked until both resumed and signaled/timed out.
 pub fn suspend(id: usize) {
     let need_barrier = crit::with_crit(|cs| {
         // SAFETY: Protected by `CritSec`.
         let s = unsafe { SCHED.get_mut(cs) };
         assert!(id < s.count, "invalid task id");
         assert!(!s.tasks[id].is_idle, "idle task cannot be suspended");
+        if id == s.current && s.tasks[id].state == TaskState::Running {
+            assert!(!arch::in_isr(), "cannot suspend running task inside an ISR");
+            // Note: `crit::with_crit` masked PRIMASK; check `cs.prev_primask`!
+            assert!(
+                !cs.was_masked(),
+                "cannot suspend running task inside a critical section"
+            );
+        }
+        if s.tasks[id].state == TaskState::Terminated || s.tasks[id].state == TaskState::Dormant {
+            return false;
+        }
+        s.tasks[id].suspended = true;
         match s.tasks[id].state {
             TaskState::Ready => {
                 s.ready.remove(id as u8);
@@ -299,9 +331,6 @@ pub fn suspend(id: usize) {
                 false
             }
             TaskState::Blocked => {
-                // Keep in delay list; if deadline passes while suspended,
-                // `on_systick` sets `wake_reason = Some(Timeout)` and `resume`
-                // will make it Ready.
                 s.tasks[id].state = TaskState::Suspended;
                 false
             }
@@ -323,12 +352,14 @@ fn resume_inner(id: usize) -> bool {
         // SAFETY: Protected by `CritSec`.
         let s = unsafe { SCHED.get_mut(cs) };
         assert!(id < s.count, "invalid task id");
-        if s.tasks[id].state != TaskState::Suspended {
+        if !s.tasks[id].suspended {
             return false;
         }
-        // If the task was suspended while sleeping and its deadline has NOT
-        // passed yet, return it to `Blocked` to finish sleeping.
-        if s.delay.contains(id as u8) && s.tasks[id].wake_reason.is_none() {
+        s.tasks[id].suspended = false;
+
+        // If still blocked on a WaitQueue or DelayList, return to `Blocked`
+        // without making it Ready until it is signaled or times out.
+        if s.tasks[id].blocked {
             s.tasks[id].state = TaskState::Blocked;
             return false;
         }
@@ -461,36 +492,35 @@ pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
     })
 }
 
-/// Wake a blocked task with `reason`. Returns `true` if preemption is needed.
+/// Wake a blocked task with `reason`.
 ///
-/// Atomic inside `CritSec`: if `wake_reason` is already set, another wake won
-/// the race and this call is a no-op. Removes the task from both the delay
-/// list and any wait queue in the same critical section.
-///
-/// If the task was `Suspended` while blocked, it is removed from both lists
-/// and its `wake_reason` is recorded; `resume()` will later make it `Ready`.
-fn wake_task_locked(s: &mut Scheduler, id: usize, reason: WakeReason) -> bool {
+/// Atomic inside `CritSec`: if `wake_reason` is already set, returns
+/// `WakeResult::AlreadyWoken`. Removes the task from both the delay list and
+/// any wait queue in the same critical section, clears `blocked`, and moves the
+/// task to `Ready` if it is not `suspended`.
+fn wake_task_locked(s: &mut Scheduler, id: usize, reason: WakeReason) -> WakeResult {
     if s.tasks[id].wake_reason.is_some() {
-        return false;
+        return WakeResult::AlreadyWoken;
     }
     s.tasks[id].wake_reason = Some(reason);
+    s.tasks[id].blocked = false;
     s.delay.remove(id as u8);
     if let Some(wq) = s.tasks[id].waiting_on.take() {
         // SAFETY: Protected by `CritSec`; `wq` is valid while task is waiting on it.
         unsafe { (*wq.0).remove(id as u8) };
     }
 
-    if s.tasks[id].state == TaskState::Blocked {
+    if !s.tasks[id].suspended && s.tasks[id].state == TaskState::Blocked {
         let prio = s.tasks[id].prio;
         s.tasks[id].state = TaskState::Ready;
         s.tasks[id].slice_remaining = config::TIME_SLICE_TICKS;
         s.ready.push_back(id as u8, prio);
         if is_started() && prio < s.tasks[s.current].prio {
             arch::pend_context_switch();
-            return true;
+            return WakeResult::WokenPreempt;
         }
     }
-    false
+    WakeResult::WokenNoSwitch
 }
 
 /// Block the currently running task with an optional wake deadline, and
@@ -521,6 +551,7 @@ pub(crate) fn block_on_wait_queue(
         let s = unsafe { SCHED.get_mut(cs) };
         let cur = s.current;
         assert!(!s.tasks[cur].is_idle, "idle task cannot block/sleep");
+        s.tasks[cur].blocked = true;
         s.tasks[cur].state = TaskState::Blocked;
         s.tasks[cur].wake_reason = None;
         s.tasks[cur].waiting_on = wq.map(WaitQueueRef);
@@ -547,16 +578,15 @@ pub(crate) fn block_on_wait_queue(
 }
 
 /// Wake `id` with `WakeReason::Signaled` inside an existing critical section.
-/// Returns `true` if `id` outranks the current task (preemption pended).
-pub(crate) fn wake_signaled_in_crit(_cs: &crit::CritSec, id: usize) -> bool {
+pub(crate) fn wake_signaled_in_crit(_cs: &crit::CritSec, id: usize) -> WakeResult {
     // SAFETY: Caller holds `CritSec`.
     let s = unsafe { SCHED.get_mut(_cs) };
     wake_task_locked(s, id, WakeReason::Signaled)
 }
 
-/// Execute `sync_barrier()` if `need_preempt` is true (must be called outside `CritSec`).
-pub(crate) fn maybe_preempt(need_preempt: bool) {
-    if need_preempt {
+/// Execute `sync_barrier()` if `res == WakeResult::WokenPreempt` (must be called outside `CritSec`).
+pub(crate) fn maybe_preempt(res: WakeResult) {
+    if res == WakeResult::WokenPreempt {
         sync_barrier();
     }
 }
@@ -653,12 +683,7 @@ pub fn on_systick() {
         let now = s.tick_count;
 
         while let Some(id) = s.delay.pop_due(now) {
-            let idx = id as usize;
-            if s.tasks[idx].state == TaskState::Suspended {
-                s.tasks[idx].wake_reason = Some(WakeReason::Timeout);
-            } else {
-                wake_task_locked(s, idx, WakeReason::Timeout);
-            }
+            let _ = wake_task_locked(s, id as usize, WakeReason::Timeout);
         }
 
         let cur = s.current;

@@ -89,7 +89,7 @@ Invoke-FerrosCase -Name "stage3" -CargoArgs @("--features", "test-stage3") -Expe
 )
 
 Invoke-FerrosCase -Name "stage4" -CargoArgs @("--features", "test-stage4") -ExpectedExit 0 -RequiredPatterns @(
-    "SysTick: cpu_clock=12000000 Hz, tick_rate=1000 Hz, reload=11999",
+    "SysTick: cpu_clock=12500000 Hz, tick_rate=1000 Hz, reload=12499",
     "Test 2 (sleep(n) never short): PASS",
     "Test 3a (sleep_until 1000 periods exact:",
     "Test 3b (plain sleep drifts:",
@@ -117,6 +117,7 @@ Invoke-FerrosCase -Name "stage4-sleep-idle-panic" -CargoArgs @("--features", "te
 )
 
 Invoke-FerrosCase -Name "stage5a" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
+    "Clock measurement: 6,250,000 instrs =",
     "Test 2 (waiters wake prio order + FIFO equals [B,D,A,C]): PASS",
     "Test 3 (direct handoff prevents stealing & max bound): PASS",
     "Test 4 (timeouts never early & removed from both lists): PASS",
@@ -125,7 +126,14 @@ Invoke-FerrosCase -Name "stage5a" -CargoArgs @() -ExpectedExit 0 -RequiredPatter
     "Test 7 (queue full/empty, timeout returns item, drop): PASS",
     "Test 8 (event flags any/all/clear & multi-wake): PASS",
     "Test 9 (ISR give/send/set wakes high task): PASS",
+    "Test 10 (suspend+resume on forever Sem/Queue/Event): PASS",
+    "Test 11 (suspended timeout + give does not lose token): PASS",
     "Stage 5A (WaitQueue, Semaphore, Queue, EventFlags): PASS"
+)
+
+Invoke-FerrosCase -Name "stage5a-suspend-crit-panic" -CargoArgs @("--features", "test-suspend-crit") -ExpectedExit 1 -RequiredPatterns @(
+    "[KERNEL PANIC]",
+    "cannot suspend running task inside a critical section"
 )
 
 Write-Host "ALL TESTS PASSED"
