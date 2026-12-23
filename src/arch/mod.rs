@@ -159,6 +159,19 @@ pub fn init_systick(reload: u32) {
     let _ = reload;
 }
 
+/// Read SysTick Current Value Register (`SYST_CVR`).
+#[inline]
+pub fn systick_cvr() -> u32 {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::systick_cvr()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        0
+    }
+}
+
 /// Stop the hardware tick timer.
 pub fn stop_systick() {
     #[cfg(target_arch = "arm")]
@@ -236,4 +249,50 @@ pub fn set_systick_hook(hook: Option<fn()>) {
     cortex_m::context::set_systick_hook(hook);
     #[cfg(not(target_arch = "arm"))]
     let _ = hook;
+}
+
+/// Initialize the hardware MPU stack guard and enable MemManage faults.
+pub fn init_mpu() {
+    #[cfg(target_arch = "arm")]
+    cortex_m::mpu::init();
+}
+
+/// Set the running task's 32-byte MPU stack guard address.
+#[inline]
+pub fn set_task_stack_guard(guard_addr: usize) {
+    #[cfg(target_arch = "arm")]
+    cortex_m::mpu::set_task_guard(guard_addr);
+    #[cfg(not(target_arch = "arm"))]
+    let _ = guard_addr;
+}
+
+/// Disable the MPU.
+#[inline]
+pub fn disable_mpu() {
+    #[cfg(target_arch = "arm")]
+    cortex_m::mpu::disable();
+}
+
+/// Read back the active task stack guard address from the MPU.
+pub fn read_task_stack_guard() -> u32 {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::mpu::read_task_guard_addr()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        0
+    }
+}
+
+/// Return `(msp_guard_start, msp_stack_bottom, msp_stack_top)`.
+pub fn msp_bounds() -> (usize, usize, usize) {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::mpu::msp_bounds()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        (0, 0, 0)
+    }
 }

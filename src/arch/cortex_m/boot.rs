@@ -230,8 +230,9 @@ pub unsafe extern "C" fn NMI_Handler() {
     exit_qemu(false);
 }
 
-/// HardFault trampoline: selects the active stack pointer (MSP or PSP) from
-/// `EXC_RETURN` bit 2 and passes it with `LR` to `hardfault_dump`.
+/// HardFault trampoline: saves faulting SP and EXC_RETURN, resets MSP to
+/// `_stack_top` and disables MPU before calling `hardfault_dump` so reporting
+/// works even after an MSP stack overflow.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn HardFault_Handler() {
@@ -241,13 +242,19 @@ pub unsafe extern "C" fn HardFault_Handler() {
         "mrseq r0, msp",
         "mrsne r0, psp",
         "mov r1, lr",
+        "ldr r2, =_stack_top",
+        "msr msp, r2",
+        "ldr r2, =0xE000ED94",
+        "movs r3, #0",
+        "str r3, [r2]",
+        "dsb",
+        "isb",
         "b {dump}",
         dump = sym hardfault_dump,
     );
 }
 
-/// MemManage trampoline: uses the same fault dumper so MPU stack overflows
-/// report CFSR/MMFAR cleanly.
+/// MemManage trampoline: uses the same safe MSP-reset + MPU-disable path.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn MemManage_Handler() {
@@ -257,6 +264,13 @@ pub unsafe extern "C" fn MemManage_Handler() {
         "mrseq r0, msp",
         "mrsne r0, psp",
         "mov r1, lr",
+        "ldr r2, =_stack_top",
+        "msr msp, r2",
+        "ldr r2, =0xE000ED94",
+        "movs r3, #0",
+        "str r3, [r2]",
+        "dsb",
+        "isb",
         "b {dump}",
         dump = sym hardfault_dump,
     );
@@ -271,6 +285,13 @@ pub unsafe extern "C" fn BusFault_Handler() {
         "mrseq r0, msp",
         "mrsne r0, psp",
         "mov r1, lr",
+        "ldr r2, =_stack_top",
+        "msr msp, r2",
+        "ldr r2, =0xE000ED94",
+        "movs r3, #0",
+        "str r3, [r2]",
+        "dsb",
+        "isb",
         "b {dump}",
         dump = sym hardfault_dump,
     );
@@ -285,6 +306,13 @@ pub unsafe extern "C" fn UsageFault_Handler() {
         "mrseq r0, msp",
         "mrsne r0, psp",
         "mov r1, lr",
+        "ldr r2, =_stack_top",
+        "msr msp, r2",
+        "ldr r2, =0xE000ED94",
+        "movs r3, #0",
+        "str r3, [r2]",
+        "dsb",
+        "isb",
         "b {dump}",
         dump = sym hardfault_dump,
     );
@@ -304,6 +332,9 @@ pub unsafe extern "C" fn Default_Handler() {
 /// Checks `CFSR.MMFSR.MSTKERR` before dereferencing `frame`, because a stack
 /// overflow into the MPU guard prevents hardware from pushing a valid frame.
 extern "C" fn hardfault_dump(frame: *const u32, exc_return: u32) -> ! {
+    // Mask interrupts so SysTick/PendSV cannot preempt while dumping fault state.
+    let _ = crate::arch::irq_save_disable();
+
     // SAFETY: `SCB_CFSR`, `SCB_HFSR`, `SCB_MMFAR`, `SCB_BFAR` are standard
     // Cortex-M3 System Control Block registers.
     let (cfsr, hfsr, mmfar, bfar) = unsafe {
@@ -318,6 +349,65 @@ extern "C" fn hardfault_dump(frame: *const u32, exc_return: u32) -> ! {
     let mmfsr = (cfsr & 0xFF) as u8;
     let bfsr = ((cfsr >> 8) & 0xFF) as u8;
     let ufsr = ((cfsr >> 16) & 0xFFFF) as u16;
+    let mmfar_valid = (mmfsr & (1 << 7)) != 0;
+    let mstkerr = (mmfsr & (1 << 4)) != 0;
+    let stacking_failed = mstkerr || ((bfsr & (1 << 4)) != 0);
+    let sp_addr = frame as usize;
+    let sp_in_ram = sp_addr >= 0x2000_0000 && sp_addr + 32 <= 0x2001_0000;
+    let from_psp = (exc_return & 4) != 0;
+
+    // Detect task or MSP stack overflow before printing the full fault dump.
+    if let Some((task_id, g_start, g_end, s_top)) = crate::kernel::sched::current_task_stack_info() {
+        let hit_task_guard = mmfar_valid && (mmfar as usize) >= g_start && (mmfar as usize) < g_end;
+        let psp_overflow = from_psp && (mstkerr || sp_addr < g_end);
+        if hit_task_guard || psp_overflow {
+            println!("\nSTACK OVERFLOW: task {}", task_id);
+            println!(
+                "  stack range: [{:#010x}..{:#010x}] (guard [{:#010x}..{:#010x}])",
+                g_end, s_top, g_start, g_end
+            );
+            if mmfar_valid {
+                println!("  SP: {:#010x}  MMFAR: {:#010x}", sp_addr, mmfar);
+            } else {
+                println!("  SP: {:#010x}  MMFAR: N/A", sp_addr);
+            }
+            if !stacking_failed && sp_in_ram && sp_addr >= g_end {
+                // SAFETY: `MSTKERR` is clear and `frame` is inside valid SRAM.
+                let pc = unsafe { frame.add(6).read_volatile() };
+                println!("  PC: {:#010x}", pc);
+            } else {
+                println!("  PC: unavailable (MSTKERR)");
+            }
+        }
+    } else {
+        let (msp_guard, msp_bottom, msp_top) = crate::arch::msp_bounds();
+        let hit_msp_guard = mmfar_valid && (mmfar as usize) >= msp_guard && (mmfar as usize) < msp_bottom;
+        let msp_overflow = !from_psp && ((mstkerr && sp_addr <= msp_bottom + 32) || sp_addr < msp_bottom);
+        if hit_msp_guard || msp_overflow {
+            println!("\nSTACK OVERFLOW: MSP");
+            println!(
+                "  stack range: [{:#010x}..{:#010x}] (guard [{:#010x}..{:#010x}])",
+                msp_bottom, msp_top, msp_guard, msp_bottom
+            );
+            if mmfar_valid {
+                println!("  SP: {:#010x}  MMFAR: {:#010x}", sp_addr, mmfar);
+            } else {
+                println!("  SP: {:#010x}  MMFAR: N/A", sp_addr);
+            }
+        }
+    }
+    if crate::kernel::sched::is_started() && !from_psp {
+        let (msp_guard, msp_bottom, msp_top) = crate::arch::msp_bounds();
+        let hit_msp_guard = mmfar_valid && (mmfar as usize) >= msp_guard && (mmfar as usize) < msp_bottom;
+        let msp_overflow = (mstkerr && sp_addr <= msp_bottom + 32) || sp_addr < msp_bottom;
+        if hit_msp_guard || msp_overflow {
+            println!("\nSTACK OVERFLOW: MSP");
+            println!(
+                "  stack range: [{:#010x}..{:#010x}] (guard [{:#010x}..{:#010x}])",
+                msp_bottom, msp_top, msp_guard, msp_bottom
+            );
+        }
+    }
 
     println!("\n================ FAULT DUMP ================");
     println!("EXC_RETURN: {:#010x}  SP: {:#010x}", exc_return, frame as u32);
@@ -360,9 +450,6 @@ extern "C" fn hardfault_dump(frame: *const u32, exc_return: u32) -> ! {
 
     // Only read the stacked frame if hardware stacking succeeded (MSTKERR == 0
     // and STKERR == 0) and SP is within LM3S6965 SRAM.
-    let stacking_failed = (mmfsr & (1 << 4)) != 0 || (bfsr & (1 << 4)) != 0;
-    let sp_addr = frame as usize;
-    let sp_in_ram = sp_addr >= 0x2000_0000 && sp_addr + 32 <= 0x2001_0000;
 
     if stacking_failed || !sp_in_ram {
         println!("Stacked frame unavailable (stacking failed or SP outside RAM).");

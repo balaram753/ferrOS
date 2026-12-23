@@ -86,6 +86,13 @@ pub fn init_systick(reload: u32) {
     }
 }
 
+/// Read SysTick Current Value Register (`SYST_CVR`, 24-bit downcounter).
+#[inline]
+pub fn systick_cvr() -> u32 {
+    // SAFETY: Reading `SYST_CVR` has no side effects.
+    unsafe { SYST_CVR.read_volatile() & 0x00FF_FFFF }
+}
+
 /// Stop SysTick (useful once a test finishes).
 pub fn stop_systick() {
     // SAFETY: Disabling SysTick via `SYST_CSR` is always valid in privileged mode.

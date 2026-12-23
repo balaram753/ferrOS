@@ -182,7 +182,7 @@ foreach ($profile in @("dev", "release")) {
         "cannot block/sleep inside an ISR"
     )
 
-    Invoke-FerrosCase -Name "$profile/stage6" -CargoArgs $profArgs -ExpectedExit 0 -RequiredPatterns @(
+    Invoke-FerrosCase -Name "$profile/stage6" -CargoArgs ($profArgs + @("--features", "test-stage6")) -ExpectedExit 0 -RequiredPatterns @(
         "Test 2 (one-shot fires once, never early): PASS",
         "Test 3 (periodic 1000 expiries,",
         "Test 4 (same-tick timers run in FIFO order [A,B,C]): PASS",
@@ -196,9 +196,43 @@ foreach ($profile in @("dev", "release")) {
         "Stage 6 (software timers): PASS"
     )
 
-    Invoke-FerrosCase -Name "$profile/stage6-block-cb-panic" -CargoArgs ($profArgs + @("--features", "test-timer-block-cb")) -ExpectedExit 1 -RequiredPatterns @(
+    Invoke-FerrosCase -Name "$profile/stage6-block-cb-panic" -CargoArgs ($profArgs + @("--features", "test-stage6,test-timer-block-cb")) -ExpectedExit 1 -RequiredPatterns @(
         "[KERNEL PANIC]",
         "cannot block inside a timer callback"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage7" -CargoArgs ($profArgs + @("--features", "test-stage7")) -ExpectedExit 0 -RequiredPatterns @(
+        "Test 7 (no false alarms, near-full stack, MPU guard readback OK): PASS",
+        "Test 8 (switch cycles):",
+        "Stage 7 (MPU stack protection): PASS"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage7-mpu-recursion" -CargoArgs ($profArgs + @("--features", "test-mpu-recursion")) -ExpectedExit 1 -RequiredPatterns @(
+        "STACK OVERFLOW: task 0"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage7-mpu-mstkerr" -CargoArgs ($profArgs + @("--features", "test-mpu-mstkerr")) -ExpectedExit 1 -RequiredPatterns @(
+        "STACK OVERFLOW: task 0",
+        "MSTKERR",
+        "PC: unavailable (MSTKERR)"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage7-mpu-pendsv" -CargoArgs ($profArgs + @("--features", "test-mpu-pendsv")) -ExpectedExit 1 -RequiredPatterns @(
+        "STACK OVERFLOW: task 0",
+        "DACCVIOL"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage7-mpu-crit" -CargoArgs ($profArgs + @("--features", "test-mpu-crit")) -ExpectedExit 1 -RequiredPatterns @(
+        "STACK OVERFLOW: task 0",
+        "FORCED: configurable fault escalated to HardFault"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage7-mpu-jump" -CargoArgs ($profArgs + @("--features", "test-mpu-jump")) -ExpectedExit 1 -RequiredPatterns @(
+        "STACK OVERFLOW: task 0 (caught at context switch)"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage7-mpu-msp" -CargoArgs ($profArgs + @("--features", "test-mpu-msp")) -ExpectedExit 1 -RequiredPatterns @(
+        "STACK OVERFLOW: MSP"
     )
 }
 

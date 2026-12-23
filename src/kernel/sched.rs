@@ -66,6 +66,7 @@ struct Tcb {
     waiting_on: Option<WaitQueueRef>,
     waiting_mutex: Option<MutexRef>,
     held_head: Option<MutexRef>,
+    stack_base: usize,
     stack_top: usize,
     canary_addr: usize,
     switch_count: u32,
@@ -87,6 +88,7 @@ impl Tcb {
             waiting_on: None,
             waiting_mutex: None,
             held_head: None,
+            stack_base: 0,
             stack_top: 0,
             canary_addr: 0,
             switch_count: 0,
@@ -146,6 +148,7 @@ pub(crate) fn pick_first_task_from_svc() -> u32 {
         s.current = first;
         s.tasks[first].state = TaskState::Running;
         s.tasks[first].switch_count = 1;
+        arch::set_task_stack_guard(s.tasks[first].stack_base);
         SCHEDULER_STARTED.store(true, Ordering::Release);
         s.tasks[first].sp
     })
@@ -199,6 +202,7 @@ fn create_task_internal<const N: usize>(
     }
 
     let base = stack.data.as_mut_ptr() as usize;
+    assert!(base & 0x1F == 0, "task stack base must be 32-byte aligned");
     let top = (base + N) & !7;
     let canary_addr = (base + config::MPU_GUARD_SIZE + 3) & !3;
 
@@ -240,6 +244,7 @@ fn create_task_internal<const N: usize>(
             waiting_on: None,
             waiting_mutex: None,
             held_head: None,
+            stack_base: base,
             stack_top: top,
             canary_addr,
             switch_count: 0,
@@ -555,6 +560,33 @@ pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
         let cur = s.current;
         s.tasks[cur].sp = outgoing_sp;
 
+        // Verify outgoing SP is in bounds and stack canary is intact (catches
+        // large stack frames that jump over the 32-byte MPU guard).
+        let guard_end = s.tasks[cur].stack_base + config::MPU_GUARD_SIZE;
+        let min_sp = s.tasks[cur].canary_addr + 4;
+        let max_sp = s.tasks[cur].stack_top;
+        let sp_usize = outgoing_sp as usize;
+        // SAFETY: `canary_addr` is valid SRAM inside task `cur`'s static stack.
+        let canary = unsafe { (s.tasks[cur].canary_addr as *const u32).read_volatile() };
+        if sp_usize < min_sp || sp_usize > max_sp || canary != STACK_CANARY {
+            arch::disable_mpu();
+            crate::println!("\nSTACK OVERFLOW: task {} (caught at context switch)", cur);
+            crate::println!(
+                "  stack range: [{:#010x}..{:#010x}] (guard [{:#010x}..{:#010x}])",
+                guard_end,
+                max_sp,
+                s.tasks[cur].stack_base,
+                guard_end
+            );
+            crate::println!(
+                "  SP: {:#010x}  canary: {:#010x} (expected {:#010x})",
+                outgoing_sp,
+                canary,
+                STACK_CANARY
+            );
+            arch::exit_qemu(false);
+        }
+
         if s.tasks[cur].state == TaskState::Running {
             s.tasks[cur].state = TaskState::Ready;
             let prio = s.tasks[cur].prio;
@@ -574,7 +606,33 @@ pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
         s.tasks[next].switch_count += 1;
         s.total_switches += 1;
         s.current = next;
+        arch::set_task_stack_guard(s.tasks[next].stack_base);
         s.tasks[next].sp
+    })
+}
+
+/// Return `(task_id, guard_start, guard_end, stack_top)` for the current task
+/// if the scheduler has started. Used by fault handlers.
+pub fn current_task_stack_info() -> Option<(usize, usize, usize, usize)> {
+    if !is_started() {
+        return None;
+    }
+    Some(crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let cur = s.current;
+        let base = s.tasks[cur].stack_base;
+        (cur, base, base + config::MPU_GUARD_SIZE, s.tasks[cur].stack_top)
+    }))
+}
+
+/// Return the 32-byte aligned stack base (MPU guard start) for task `id`.
+pub fn task_stack_base(id: usize) -> usize {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        assert!(id < s.count, "invalid task id");
+        s.tasks[id].stack_base
     })
 }
 

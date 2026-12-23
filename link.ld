@@ -10,6 +10,9 @@ MEMORY
 ENTRY(Reset_Handler)
 
 _stack_top = ORIGIN(RAM) + LENGTH(RAM);
+_msp_stack_size = 4K;
+_msp_stack_bottom = _stack_top - _msp_stack_size;
+_msp_guard_start = _msp_stack_bottom - 32;
 
 SECTIONS
 {
@@ -60,6 +63,8 @@ SECTIONS
         . = ALIGN(4);
         _ebss = .;
     } > RAM
+
+    ASSERT(_ebss <= _msp_guard_start, "ERROR: .bss reaches MSP MPU guard region")
 
     /DISCARD/ :
     {

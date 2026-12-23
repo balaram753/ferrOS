@@ -2,5 +2,6 @@
 
 pub mod boot;
 pub mod context;
+pub mod mpu;
 pub mod semihosting;
 pub mod uart;
