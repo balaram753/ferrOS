@@ -188,58 +188,89 @@ Cortex-M3 on `lm3s6965evb` implements **3 priority bits** (values `0x00`, `0x20`
      - If a **mutex owner** is suspended, it keeps ownership and priority inheritance continues to update its effective priority while suspended, so it runs at the inherited priority once resumed.
      - If a **mutex waiter** is suspended, it stays in the mutex's `WaitQueue` (and `DelayList` if timed); if unlocked while suspended, ownership is handed to it and it runs once resumed; if it times out while suspended, it is removed and the owner's priority is recalculated.
 
-4. **Rust Type Safety & Context Guards**:
+4. **Rust Type Safety & Misuse Guards**:
    - `Mutex<T>` and `Queue<T, N>` require `T: Send` (data crosses task boundaries); `MutexGuard<'a, T>` is `!Send` (must be unlocked by the locking task).
-   - Each task stack wrapper/token is single-use (`&'static mut Stack<N>` consumed on task creation) so two tasks cannot alias the same stack.
-   - Calling any blocking function from an ISR (`IPSR != 0`) or from inside a critical section (`PRIMASK != 0`) is rejected immediately (returns `Err(KernelError::WouldBlockInIsr)` / panics as documented per API).
+   - Each task stack wrapper (`StaticStack<N>`) hands out at most one `&'static mut TaskStack<N>` via an atomic `swap(true)` so two tasks cannot alias the same stack.
+   - Calling any blocking function (`sleep`, `sleep_until`, `Semaphore::take`, `Queue::send`/`recv`, `EventFlags::wait`, `Mutex::lock`, and their `_timeout` variants) from an ISR (`IPSR != 0`), inside a critical section (`PRIMASK != 0`), from the idle task, or from a software timer callback panics immediately — even when the resource is already available.
+   - `Mutex::lock()` panics on self-lock, deadlock cycles, or if a task exits while holding a mutex.
+   - `sleep(n)` panics if `n > 2^31 - 2`; `timer::create` / `change_period` reject `period == 0 || period > 2^30` (`TimerError::InvalidPeriod`).
+   - `try_*` and `*_from_isr` functions return `SyncError` (`WouldBlock`, `Timeout`, `Full`, `MaxCount`) or `TimerError` without blocking.
 
 5. **ISR-Safe Primitives**:
-   - `Semaphore::give_from_isr()`, `Queue::send_from_isr()`, and `EventFlags::set_from_isr()` never block.
+   - `Semaphore::give_from_isr()`, `Queue::send_from_isr()`, `EventFlags::set_from_isr()`, `sched::resume_from_isr()`, and `timer::start_from_isr()` / `stop_from_isr()` / `reset_from_isr()` never block.
    - They take a short critical section, update state, wake the highest-priority waiter if any (removing it from the delay list too), and request `PendSV` if the woken task outranks the currently running task.
+
+6. **Software Timers (`timer.rs`)**:
+   - Fixed pool of `config::MAX_TIMERS` slots with generation numbers so stale handles cannot affect reused slots.
+   - `timer::init()` spawns the timer service task (`config::TIMER_TASK_PRIO`, `config::TIMER_TASK_STACK_SIZE`) and is safe/idempotent before or after `sched::start()`.
+   - Checking the next expiry and blocking happen in one critical section so a `start()` in between is not lost. Periodic timers advance on `exp + period` in O(1) using division for missed expiries.
+   - Callbacks run in the timer task, never in an ISR or critical section. `stop()` / `reset()` clear `pending_run` so an expired-but-not-yet-started callback is cancelled.
+
+7. **MPU Stack Protection (`mpu.rs`)**:
+   - `sched::start()` calls `arch::init_mpu()` (also safe if called earlier at boot). Verifies `MPU_TYPE.DREGION >= 2`, enables MPU with `PRIVDEFENA = 1` and `HFNMIENA = 0`, and enables `MemManage` in `SCB.SHCSR`.
+   - Region 0 is a fixed 32-byte no-access guard (`AP = 0b000`) at `_msp_guard_start` below `_msp_stack_bottom` in `link.ld` (with an `ASSERT` that `.bss` does not reach it).
+   - Region 1 moves on `SVCall` and every `PendSV` (`context_switch`) to the incoming task's 32-byte-aligned `stack_base`, followed by `dsb` + `isb`.
+   - `context_switch` also verifies outgoing `SP` is in `[canary_addr + 4 .. stack_top]` and `STACK_CANARY` (`0xDEAD_BEEF`) is intact, catching large frames that jump over the 32-byte guard.
+
+8. **CPU Stats & Deadlock Detection (`sched.rs`)**:
+   - Each task tracks a 64-bit `run_cycles` counter updated on every switch from a 64-bit `tick_count_64` + `SYST_CVR`, latching `SYST_CSR.COUNTFLAG`, `SCB.ICSR.PENDSTSET`, and wrap-around so time is strictly monotonic even when interrupts are masked or a higher-priority IRQ preempts `SysTick`. Interrupt handler time is charged to the interrupted task.
+   - `stats_snapshot()` copies task counters inside one short critical section and computes stack high-water marks and largest-remainder integer CPU% (summing to 100%) outside it.
+   - `idle_task` runs `check_possible_deadlock()` before `wfi`. It reports `[POSSIBLE DEADLOCK]` once until another task runs when: only idle is runnable, `DelayList` is empty, no software timer is active, and at least one non-idle task is blocked/suspended without `set_waiting_for_irq(id, true)`. With feature `deadlock-panic` (`config::DEADLOCK_PANIC`), it panics instead.
 
 ---
 
 ## 7. Testing Strategy
 
-- **Host unit tests (`cargo test --target x86_64-pc-windows-msvc`)**: Pure logic modules (`ReadyBitmap`, wait/delay list ordering, wrap-safe tick math) are tested on the host.
+- **Host unit tests (`cargo test --target x86_64-pc-windows-msvc`)**: Pure logic modules (`ReadyLists`, `WaitQueue`, `DelayList`, `TimerList`, wrap-safe tick math) are tested on the host.
 - **QEMU integration tests**:
   - Built with `cargo` on Windows and executed via `qemu-system-arm` inside WSL (`scripts/run-qemu.ps1`) using `-icount shift=5,sleep=off` for deterministic, repeatable timing and a 10-second `timeout` guard.
   - QEMU `lm3s6965evb` boots with `SYSCTL.RCC` at its reset state (`0x078e_3ac0`, PLL bypassed) and drives SysTick at **12.5 MHz** (`80 ns` per SysTick cycle). On real hardware, the reset/clock init must configure the PLL / `SYSCTL.RCC` to match `config::CPU_CLOCK_HZ` before starting SysTick.
-  - Test interrupts are triggered by pending an unused NVIC IRQ (e.g., IRQ 0 via `NVIC_ISPR0`).
+  - Test interrupts are triggered via NVIC `IRQ 0` (`NVIC_ISPR0`) and hardware `Timer0A` (`IRQ 19`).
   - Pass/fail is reported over ARM semihosting (`SYS_EXIT`).
+  - `scripts/test-all.ps1` runs host unit tests, all Stage 1–8 QEMU test builds, the default demo, and all 4 examples in both `dev` and `--release`.
 
 ---
 
-## 6. Planned File Structure
+## 8. File Structure
 
 ```
 e:\R-RTOS\
 ├── Cargo.toml
-├── .cargo/config.toml        # Default target thumbv7m-none-eabi + linker flags
-├── memory.x                  # Linker script for lm3s6965evb (256K Flash, 64K RAM)
+├── .cargo/config.toml        # Default target thumbv7m-none-eabi + runner
+├── link.ld                   # Linker script for lm3s6965evb (256K Flash, 64K RAM, MSP guard)
 ├── DESIGN.md                 # This document
+├── README.md                 # Build, run, debug, API overview, limitations
+├── scripts/
+│   ├── run-qemu.ps1          # WSL qemu-system-arm runner with 10s timeout
+│   └── test-all.ps1          # Full regression suite (host + dev + release)
+├── examples/
+│   ├── blinky.rs             # Two periodic tasks using sleep_until
+│   ├── producer_consumer.rs  # Bounded Queue<T, N> example
+│   ├── priority_inversion.rs # Mutex (PI) vs Semaphore (no PI) comparison
+│   └── stats.rs              # CPU load table + possible-deadlock report
 └── src/
-    ├── main.rs               # Kernel entry & QEMU test runner
-    ├── lib.rs                # Library root (for host `cargo test` of pure logic)
+    ├── main.rs               # Default demo & feature-gated stage test dispatcher
+    ├── lib.rs                # Library root (kernel + arch + config)
     ├── config.rs             # Priorities, stack sizes, tick rate, max tasks/timers
+    ├── tests/                # Per-stage QEMU integration tests (stage1.rs .. stage8.rs)
     ├── arch/
-    │   ├── mod.rs            # Portable Arch port trait / functions
+    │   ├── mod.rs            # Portable Arch port interface
     │   └── cortex_m/
     │       ├── mod.rs        # Cortex-M3 port implementation
-    │       ├── boot.rs       # Vector table, Reset_Handler (.data/.bss), HardFault/MemManage
-    │       ├── context.rs    # Naked SVC & PendSV handlers, initial stack frame
+    │       ├── boot.rs       # Vector table, Reset_Handler, fault dumpers, Timer0A/IRQ0
+    │       ├── context.rs    # Naked SVC & PendSV handlers, SysTick, initial frame
     │       ├── mpu.rs        # MPU stack guard configuration
     │       ├── semihosting.rs# QEMU semihosting exit (SYS_EXIT)
     │       └── uart.rs       # LM3S6965 UART0 driver
     └── kernel/
         ├── mod.rs
-        ├── bitmap.rs         # O(1) 32-level ReadyBitmap (CLZ) + unit tests
+        ├── bitmap.rs         # O(1) 32-level ReadyLists (CLZ) + host unit tests
         ├── crit.rs           # SyncCell & nestable PRIMASK critical section
         ├── print.rs          # print! / println! macros over UART0
-        ├── task.rs           # TCB, TaskState, static task pool, canary/watermark
-        ├── sched.rs          # Preemptive + round-robin scheduler
-        ├── time.rs           # 1 kHz SysTick, wrap-safe tick math, sleep / sleep_until
+        ├── task.rs           # StaticStack<N>, TaskStack<N>, canary/watermark constants
+        ├── wait.rs           # Priority-ordered WaitQueue + host unit tests
+        ├── time.rs           # Wrap-safe tick math & DelayList + host unit tests
+        ├── sched.rs          # Scheduler, TCBs, CPU stats, deadlock detector
         ├── sync.rs           # Mutex<T> (PI), Semaphore, EventFlags, Queue<T, N>
-        ├── timer.rs          # Software timers (one-shot & periodic) + timer task
-        └── stats.rs          # Per-task CPU usage & deadlock detector
+        └── timer.rs          # Software timers (one-shot & periodic) + timer task
 ```

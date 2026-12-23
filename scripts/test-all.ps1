@@ -34,7 +34,7 @@ function Invoke-FerrosCase {
 Write-Host "=== Running host-unit-tests ==="
 $prevPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-$hostOut = (& cargo test --target x86_64-pc-windows-msvc 2>&1 | Out-String)
+$hostOut = (& cargo test --lib --target x86_64-pc-windows-msvc 2>&1 | Out-String)
 $hostExit = $LASTEXITCODE
 $ErrorActionPreference = $prevPref
 Write-Host $hostOut
@@ -267,6 +267,30 @@ foreach ($profile in @("dev", "release")) {
         "[POSSIBLE DEADLOCK]",
         "[KERNEL PANIC]",
         "possible deadlock detected"
+    )
+
+    Invoke-FerrosCase -Name "$profile/demo" -CargoArgs $profArgs -ExpectedExit 0 -RequiredPatterns @(
+        "ferros v0.1.0 demo complete."
+    )
+
+    Invoke-FerrosCase -Name "$profile/example-blinky" -CargoArgs ($profArgs + @("--example", "blinky")) -ExpectedExit 0 -RequiredPatterns @(
+        "blinky example complete."
+    )
+
+    Invoke-FerrosCase -Name "$profile/example-producer-consumer" -CargoArgs ($profArgs + @("--example", "producer_consumer")) -ExpectedExit 0 -RequiredPatterns @(
+        "producer_consumer example complete (sum=36)."
+    )
+
+    Invoke-FerrosCase -Name "$profile/example-priority-inversion" -CargoArgs ($profArgs + @("--example", "priority_inversion")) -ExpectedExit 0 -RequiredPatterns @(
+        "Mutex wait (with priority inheritance):",
+        "Semaphore wait (no priority inheritance):",
+        "priority_inversion example complete."
+    )
+
+    Invoke-FerrosCase -Name "$profile/example-stats" -CargoArgs ($profArgs + @("--example", "stats")) -ExpectedExit 0 -RequiredPatterns @(
+        "=== CPU & STACK STATS",
+        "[POSSIBLE DEADLOCK]",
+        "stats example complete."
     )
 }
 
