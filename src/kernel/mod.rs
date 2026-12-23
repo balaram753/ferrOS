@@ -7,4 +7,5 @@ pub mod sched;
 pub mod sync;
 pub mod task;
 pub mod time;
+pub mod timer;
 pub mod wait;

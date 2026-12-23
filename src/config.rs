@@ -22,5 +22,11 @@ pub const TIME_SLICE_TICKS: u32 = 10;
 /// Maximum number of active software timers.
 pub const MAX_TIMERS: usize = 8;
 
+/// Priority of the software timer service task (0 = highest).
+pub const TIMER_TASK_PRIO: u8 = 2;
+
+/// Stack size in bytes for the software timer service task.
+pub const TIMER_TASK_STACK_SIZE: usize = 1024;
+
 /// Size of the MPU no-access stack guard region in bytes (must be a power of 2 >= 32).
 pub const MPU_GUARD_SIZE: usize = 32;

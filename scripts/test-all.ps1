@@ -141,7 +141,7 @@ foreach ($profile in @("dev", "release")) {
         "cannot suspend running task inside a critical section"
     )
 
-    Invoke-FerrosCase -Name "$profile/stage5b" -CargoArgs $profArgs -ExpectedExit 0 -RequiredPatterns @(
+    Invoke-FerrosCase -Name "$profile/stage5b" -CargoArgs ($profArgs + @("--features", "test-stage5b")) -ExpectedExit 0 -RequiredPatterns @(
         "Test 0 (pending IRQ at start() wakes high task): PASS",
         "Test 1 (PI ON: high task wait =",
         "Test 2 (3-task, 2-mutex PI chain -> prio 3): PASS",
@@ -153,33 +153,52 @@ foreach ($profile in @("dev", "release")) {
         "Stage 5B (Mutex with Priority Inheritance): PASS"
     )
 
-    Invoke-FerrosCase -Name "$profile/stage5b-no-pi" -CargoArgs ($profArgs + @("--features", "test-no-pi")) -ExpectedExit 0 -RequiredPatterns @(
+    Invoke-FerrosCase -Name "$profile/stage5b-no-pi" -CargoArgs ($profArgs + @("--features", "test-stage5b,test-no-pi")) -ExpectedExit 0 -RequiredPatterns @(
         "Test 1 (PI OFF: high task wait ="
     )
 
-    Invoke-FerrosCase -Name "$profile/stage5b-self-lock" -CargoArgs ($profArgs + @("--features", "test-self-lock")) -ExpectedExit 1 -RequiredPatterns @(
+    Invoke-FerrosCase -Name "$profile/stage5b-self-lock" -CargoArgs ($profArgs + @("--features", "test-stage5b,test-self-lock")) -ExpectedExit 1 -RequiredPatterns @(
         "[KERNEL PANIC]",
         "Mutex self-lock detected: task"
     )
 
-    Invoke-FerrosCase -Name "$profile/stage5b-deadlock" -CargoArgs ($profArgs + @("--features", "test-deadlock")) -ExpectedExit 1 -RequiredPatterns @(
+    Invoke-FerrosCase -Name "$profile/stage5b-deadlock" -CargoArgs ($profArgs + @("--features", "test-stage5b,test-deadlock")) -ExpectedExit 1 -RequiredPatterns @(
         "[KERNEL PANIC]",
         "Mutex deadlock cycle detected: task"
     )
 
-    Invoke-FerrosCase -Name "$profile/stage5b-mutex-exit" -CargoArgs ($profArgs + @("--features", "test-mutex-exit")) -ExpectedExit 1 -RequiredPatterns @(
+    Invoke-FerrosCase -Name "$profile/stage5b-mutex-exit" -CargoArgs ($profArgs + @("--features", "test-stage5b,test-mutex-exit")) -ExpectedExit 1 -RequiredPatterns @(
         "[KERNEL PANIC]",
         "exited while holding a mutex"
     )
 
-    Invoke-FerrosCase -Name "$profile/stage5b-avail-crit" -CargoArgs ($profArgs + @("--features", "test-avail-crit")) -ExpectedExit 1 -RequiredPatterns @(
+    Invoke-FerrosCase -Name "$profile/stage5b-avail-crit" -CargoArgs ($profArgs + @("--features", "test-stage5b,test-avail-crit")) -ExpectedExit 1 -RequiredPatterns @(
         "[KERNEL PANIC]",
         "cannot block/sleep inside a critical section"
     )
 
-    Invoke-FerrosCase -Name "$profile/stage5b-avail-isr" -CargoArgs ($profArgs + @("--features", "test-avail-isr")) -ExpectedExit 1 -RequiredPatterns @(
+    Invoke-FerrosCase -Name "$profile/stage5b-avail-isr" -CargoArgs ($profArgs + @("--features", "test-stage5b,test-avail-isr")) -ExpectedExit 1 -RequiredPatterns @(
         "[KERNEL PANIC]",
         "cannot block/sleep inside an ISR"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage6" -CargoArgs $profArgs -ExpectedExit 0 -RequiredPatterns @(
+        "Test 2 (one-shot fires once, never early): PASS",
+        "Test 3 (periodic 1000 expiries,",
+        "Test 4 (same-tick timers run in FIFO order [A,B,C]): PASS",
+        "Test 5 (starting sooner timer wakes timer task early): PASS",
+        "Test 6 (stop/reset/change_period & stop-after-expiry): PASS",
+        "Test 7 (callback restarts/stops/deletes own timer): PASS",
+        "Test 8 (slow callback missed=",
+        "Test 9 (ISR start/stop/reset + 1-cycle sleep sweep): PASS",
+        "Test 10 (pool full & stale handle rejected): PASS",
+        "Test 11 (timers across u32::MAX wrap): PASS",
+        "Stage 6 (software timers): PASS"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage6-block-cb-panic" -CargoArgs ($profArgs + @("--features", "test-timer-block-cb")) -ExpectedExit 1 -RequiredPatterns @(
+        "[KERNEL PANIC]",
+        "cannot block inside a timer callback"
     )
 }
 

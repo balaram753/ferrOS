@@ -59,6 +59,7 @@ struct Tcb {
     prio: u8,
     slice_remaining: u32,
     is_idle: bool,
+    in_timer_callback: bool,
     blocked: bool,
     suspended: bool,
     wake_reason: Option<WakeReason>,
@@ -79,6 +80,7 @@ impl Tcb {
             prio: (config::MAX_PRIORITIES - 1) as u8,
             slice_remaining: config::TIME_SLICE_TICKS,
             is_idle: false,
+            in_timer_callback: false,
             blocked: false,
             suspended: false,
             wake_reason: None,
@@ -231,6 +233,7 @@ fn create_task_internal<const N: usize>(
             prio,
             slice_remaining: config::TIME_SLICE_TICKS,
             is_idle,
+            in_timer_callback: false,
             blocked: false,
             suspended,
             wake_reason: None,
@@ -635,18 +638,31 @@ pub fn block_current(deadline: Option<u32>) -> WakeReason {
     block_on_wait_queue(None, deadline)
 }
 
-/// Panic if the caller is in an ISR, inside a critical section, or the idle task.
+/// Set whether the current task is executing a user timer callback.
+pub(crate) fn set_in_timer_callback(in_cb: bool) {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let cur = s.current;
+        s.tasks[cur].in_timer_callback = in_cb;
+    });
+}
+
+/// Panic if the caller is in an ISR, inside a critical section, inside a
+/// timer callback, or the idle task.
 pub(crate) fn assert_can_block() {
     assert!(!arch::in_isr(), "cannot block/sleep inside an ISR");
     assert!(
         !arch::is_primask_set(),
         "cannot block/sleep inside a critical section"
     );
-    let is_idle = crit::with_crit(|cs| {
+    let (is_idle, in_cb) = crit::with_crit(|cs| {
         // SAFETY: Protected by `CritSec`.
         let s = unsafe { SCHED.get_mut(cs) };
-        s.tasks[s.current].is_idle
+        let t = &s.tasks[s.current];
+        (t.is_idle, t.in_timer_callback)
     });
+    assert!(!in_cb, "cannot block inside a timer callback");
     assert!(!is_idle, "idle task cannot block/sleep");
 }
 
