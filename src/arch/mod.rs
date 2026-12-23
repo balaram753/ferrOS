@@ -211,6 +211,19 @@ pub fn systick_pending() -> bool {
     }
 }
 
+/// Read and clear `SYST_CSR.COUNTFLAG` (true if SysTick counted down to 0).
+#[inline]
+pub fn systick_countflag() -> bool {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::systick_countflag()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        false
+    }
+}
+
 /// Stop the hardware tick timer.
 pub fn stop_systick() {
     #[cfg(target_arch = "arm")]

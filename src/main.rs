@@ -3122,7 +3122,7 @@ mod stage8_tests {
     use ferros::arch;
     use ferros::config;
     use ferros::kernel::crit;
-    use ferros::kernel::sched::{self, TaskStat};
+    use ferros::kernel::sched::{self, TaskStat, WaitObject};
     use ferros::kernel::sync::{Mutex, Semaphore};
     use ferros::kernel::task::StaticStack;
     use ferros::kernel::timer::{self, TimerHandle, TimerMode};
@@ -3152,6 +3152,11 @@ mod stage8_tests {
     static REBLOCK_WAKES: AtomicU32 = AtomicU32::new(0);
     static TIMER0_MODE: AtomicU32 = AtomicU32::new(0);
     static SUP_ID: AtomicUsize = AtomicUsize::new(0);
+    static IRQ_SAMPLE_LO: AtomicU32 = AtomicU32::new(0);
+    static IRQ_SAMPLE_HI: AtomicU32 = AtomicU32::new(0);
+    static IRQ_SAMPLE_DONE: AtomicU32 = AtomicU32::new(0);
+    static IRQ_TARGET_TICK: AtomicU32 = AtomicU32::new(0);
+    static IRQ_IN_WINDOW: AtomicU32 = AtomicU32::new(0);
 
     fn burn_cycles(cycles: u64) {
         let start = sched::now_cycles();
@@ -3183,6 +3188,16 @@ mod stage8_tests {
                 // Re-arm Timer0A in mode 1 to wake supervisor after 2nd deadlock report.
                 TIMER0_MODE.store(1, Ordering::Release);
                 arch::arm_timer0_oneshot(10 * (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ));
+            }
+            4 => {
+                let t = sched::now_cycles();
+                let target = IRQ_TARGET_TICK.load(Ordering::Acquire);
+                if sched::tick_count() == target && arch::systick_cvr() > 10_000 {
+                    IRQ_IN_WINDOW.fetch_add(1, Ordering::AcqRel);
+                }
+                IRQ_SAMPLE_LO.store(t as u32, Ordering::Release);
+                IRQ_SAMPLE_HI.store((t >> 32) as u32, Ordering::Release);
+                IRQ_SAMPLE_DONE.store(1, Ordering::Release);
             }
             _ => {}
         }
@@ -3221,6 +3236,7 @@ mod stage8_tests {
 
     extern "C" fn irq_waiter_task(_arg: usize) -> ! {
         IRQ_SEM.take().unwrap();
+        SUP_SEM.give().unwrap();
         sched::exit();
     }
 
@@ -3309,6 +3325,66 @@ mod stage8_tests {
         assert!(wrap_seen, "Test 2 did not observe SysTick wrap");
         println!("Test 2 (monotonic across SysTick wrap, {} samples): PASS", samples);
 
+        // Test 2a: now_cycles across u32::MAX tick wrap
+        let saved_tick = sched::tick_count();
+        sched::set_tick_count(u32::MAX - 2);
+        let c_before_u32 = sched::now_cycles();
+        sched::sleep(5);
+        let c_after_u32 = sched::now_cycles();
+        sched::set_tick_count(saved_tick.wrapping_add(5));
+        assert!(
+            c_after_u32 > c_before_u32,
+            "Test 2a failed: now_cycles wrapped backwards at u32::MAX! before={}, after={}",
+            c_before_u32,
+            c_after_u32
+        );
+        println!("Test 2a (now_cycles across u32::MAX wrap): PASS");
+
+        // Test 2b: 1-cycle sweep with higher-priority IRQ (Timer0A prio 0x80 > SysTick 0xC0)
+        // across the SysTick wrap window (after wrap, before on_systick counts the tick).
+        IRQ_IN_WINDOW.store(0, Ordering::Release);
+        TIMER0_MODE.store(4, Ordering::Release);
+        for d in 150..=350u32 {
+            let t0 = sched::tick_count();
+            while sched::tick_count() == t0 {
+                core::hint::spin_loop();
+            }
+            let t1 = sched::tick_count();
+            IRQ_TARGET_TICK.store(t1, Ordering::Release);
+            while arch::systick_cvr() > 250 {
+                core::hint::spin_loop();
+            }
+            let prev = sched::now_cycles();
+            IRQ_SAMPLE_DONE.store(0, Ordering::Release);
+            arch::arm_timer0_oneshot(d);
+            while IRQ_SAMPLE_DONE.load(Ordering::Acquire) == 0 {
+                core::hint::spin_loop();
+            }
+            let irq_t = ((IRQ_SAMPLE_HI.load(Ordering::Acquire) as u64) << 32)
+                | (IRQ_SAMPLE_LO.load(Ordering::Acquire) as u64);
+            assert!(
+                irq_t >= prev,
+                "Test 2b failed at d={}: higher-prio IRQ saw time go backwards! prev={}, irq={}",
+                d,
+                prev,
+                irq_t
+            );
+            while sched::tick_count() == t1 {
+                core::hint::spin_loop();
+            }
+            let after = sched::now_cycles();
+            assert!(
+                after >= irq_t,
+                "Test 2b failed at d={}: after-tick time < irq time! irq={}, after={}",
+                d,
+                irq_t,
+                after
+            );
+        }
+        let in_win = IRQ_IN_WINDOW.load(Ordering::Acquire);
+        assert!(in_win > 0, "Test 2b sweep never landed inside the wrap window");
+        println!("Test 2b (higher-prio IRQ 1-cycle sweep, in_window={}): PASS", in_win);
+
         // Test 3: Mostly sleeping system shows idle near 100%
         sched::reset_cpu_stats();
         sched::sleep(200);
@@ -3325,9 +3401,18 @@ mod stage8_tests {
         sched::set_waiting_for_irq(sup, true);
 
         // Test 4: Two tasks waiting on semaphores nobody gives
-        let _d1 = sched::create_task(STACK_D1.take(), dead_sem1_task, 0, 5);
-        let _d2 = sched::create_task(STACK_D2.take(), dead_sem2_task, 0, 6);
+        let d1 = sched::create_task(STACK_D1.take(), dead_sem1_task, 0, 5);
+        let d2 = sched::create_task(STACK_D2.take(), dead_sem2_task, 0, 6);
         wait_via_timer0(15, 1);
+        let r4 = sched::last_deadlock_report();
+        assert_eq!(r4.count, 1);
+        assert_eq!(r4.len, 2);
+        assert_eq!(r4.entries[0].id, d1);
+        assert_eq!(r4.entries[0].wait_obj, WaitObject::Semaphore);
+        assert_eq!(r4.entries[0].mutex_owner, None);
+        assert_eq!(r4.entries[1].id, d2);
+        assert_eq!(r4.entries[1].wait_obj, WaitObject::Semaphore);
+        assert_eq!(r4.entries[1].mutex_owner, None);
         DEAD_SEM1.give().unwrap();
         DEAD_SEM2.give().unwrap();
         sched::sleep(5);
@@ -3335,15 +3420,26 @@ mod stage8_tests {
 
         // Test 5: Chain through mutex shows the right owner
         let owner_id = sched::create_task(STACK_M1.take(), mutex_owner_task, 0, 5);
-        let _waiter_id = sched::create_task(STACK_M2.take(), mutex_waiter_task, 0, 6);
+        let waiter_id = sched::create_task(STACK_M2.take(), mutex_waiter_task, 0, 6);
         wait_via_timer0(15, 1);
+        let r5 = sched::last_deadlock_report();
+        assert_eq!(r5.count, 2);
+        assert_eq!(r5.len, 2);
+        assert_eq!(r5.entries[0].id, owner_id);
+        assert_eq!(r5.entries[0].wait_obj, WaitObject::Semaphore);
+        assert_eq!(r5.entries[0].mutex_owner, None);
+        assert_eq!(r5.entries[1].id, waiter_id);
+        assert_eq!(r5.entries[1].wait_obj, WaitObject::Mutex);
+        assert_eq!(r5.entries[1].mutex_owner, Some(owner_id));
         CHAIN_SEM.give().unwrap();
         sched::sleep(5);
         println!("Test 5 (mutex chain owner=task {} reported): PASS", owner_id);
 
         // Test 6: No false report for sleeping tasks, active timers, or waiting_for_irq
+        let count_before_6 = sched::deadlock_report_count();
         // 6a: sleeping
         sched::sleep(10);
+        assert_eq!(sched::deadlock_report_count(), count_before_6);
         // 6b: active timer
         timer::init();
         let _d_tmr = sched::create_task(STACK_TMR_DEAD.take(), dead_sem1_task, 0, 5);
@@ -3351,18 +3447,29 @@ mod stage8_tests {
         timer::start(th).unwrap();
         wait_via_timer0(20, 1);
         timer::delete(th).unwrap();
-        // 6c: waiting_for_irq
+        assert_eq!(sched::deadlock_report_count(), count_before_6);
+        // 6c: waiting_for_irq (s.delay is empty while both tasks block)
         let irqw = sched::create_task(STACK_IRQW.take(), irq_waiter_task, 0, 5);
         sched::set_waiting_for_irq(irqw, true);
-        TIMER0_MODE.store(2, Ordering::Release);
-        arch::arm_timer0_oneshot(10 * (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ));
-        sched::sleep(20);
+        wait_via_timer0(10, 2);
+        assert_eq!(
+            sched::deadlock_report_count(),
+            count_before_6,
+            "Test 6 failed: false deadlock report on waiting_for_irq!"
+        );
+        sched::sleep(5);
         println!("Test 6 (no false deadlock on sleep/timer/irq_waiter): PASS");
 
         // Test 7: After IRQ wakes a task and it blocks again, a second report appears
         let rb_id = sched::create_task(STACK_RB.take(), reblock_task, 0, 5);
         wait_via_timer0(10, 3);
         assert_eq!(REBLOCK_WAKES.load(Ordering::Acquire), 1);
+        let r7 = sched::last_deadlock_report();
+        assert_eq!(r7.count, count_before_6 + 2);
+        assert_eq!(r7.len, 1);
+        assert_eq!(r7.entries[0].id, rb_id);
+        assert_eq!(r7.entries[0].wait_obj, WaitObject::Semaphore);
+        assert_eq!(r7.entries[0].mutex_owner, None);
         REBLOCK_SEM.give().unwrap();
         sched::sleep(5);
         println!("Test 7 (second deadlock report after IRQ wake + reblock of task {}): PASS", rb_id);

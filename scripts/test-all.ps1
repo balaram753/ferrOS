@@ -250,6 +250,8 @@ foreach ($profile in @("dev", "release")) {
         "Test 1 (50/30/20 load:",
         "sum=100%): PASS",
         "Test 2 (monotonic across SysTick wrap,",
+        "Test 2a (now_cycles across u32::MAX wrap): PASS",
+        "Test 2b (higher-prio IRQ 1-cycle sweep, in_window=",
         "Test 3 (mostly sleeping idle=",
         "[POSSIBLE DEADLOCK]",
         "Blocked on semaphore",

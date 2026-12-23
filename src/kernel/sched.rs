@@ -123,6 +123,7 @@ pub(crate) struct Scheduler {
     ready: ReadyLists<{ config::MAX_TASKS }, { config::MAX_PRIORITIES }>,
     delay: DelayList<{ config::MAX_TASKS }>,
     tick_count: u32,
+    tick_count_64: u64,
     count: usize,
     current: usize,
     idle_id: usize,
@@ -131,7 +132,10 @@ pub(crate) struct Scheduler {
     exited_count: u32,
     last_switch_cycles: u64,
     stats_reset_cycles: u64,
+    last_cycles: u64,
+    latched_wrap: bool,
     deadlock_reported: bool,
+    last_deadlock: DeadlockReport,
 }
 
 impl Scheduler {
@@ -141,6 +145,7 @@ impl Scheduler {
             ready: ReadyLists::new(),
             delay: DelayList::new(),
             tick_count: 0,
+            tick_count_64: 0,
             count: 0,
             current: 0,
             idle_id: usize::MAX,
@@ -149,7 +154,10 @@ impl Scheduler {
             exited_count: 0,
             last_switch_cycles: 0,
             stats_reset_cycles: 0,
+            last_cycles: 0,
+            latched_wrap: false,
             deadlock_reported: false,
+            last_deadlock: DeadlockReport::empty(),
         }
     }
 }
@@ -168,27 +176,33 @@ pub fn is_started() -> bool {
 /// accounting for a pending SysTick wrap (`SCB.ICSR.PENDSTSET`) when
 /// interrupts are masked.
 #[inline]
-fn now_cycles_in_crit(s: &Scheduler) -> u64 {
+fn now_cycles_in_crit(s: &mut Scheduler) -> u64 {
     if !arch::systick_enabled() {
         let period = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) as u64;
-        return (s.tick_count as u64) * period;
+        return s.tick_count_64 * period;
     }
     let rvr = arch::systick_rvr();
     let period = (rvr as u64) + 1;
-    let ticks = s.tick_count as u64;
+    let ticks = s.tick_count_64;
     let cvr1 = arch::systick_cvr();
-    let mut pending = arch::systick_pending();
+    let countflag = arch::systick_countflag();
+    let pend = arch::systick_pending();
     let cvr2 = arch::systick_cvr();
-    let cvr = if cvr2 > cvr1 {
-        // SysTick wrapped between `cvr1` and `cvr2`; re-sample `PENDSTSET`.
-        pending = arch::systick_pending();
-        cvr2
-    } else {
-        cvr1
-    };
+    if countflag || pend || cvr2 > cvr1 {
+        s.latched_wrap = true;
+    }
+    let cvr = if cvr2 > cvr1 { cvr2 } else { cvr1 };
     let elapsed_in_tick = rvr.saturating_sub(cvr) as u64;
-    let wrap_add = if pending { 1 } else { 0 };
-    (ticks + wrap_add) * period + elapsed_in_tick
+    let mut wrap_add = if s.latched_wrap { 1 } else { 0 };
+    let mut total = (ticks + wrap_add) * period + elapsed_in_tick;
+    if !s.latched_wrap && total < s.last_cycles {
+        // CVR wrapped before QEMU/hardware set COUNTFLAG/PENDSTSET.
+        s.latched_wrap = true;
+        wrap_add = 1;
+        total = (ticks + wrap_add) * period + elapsed_in_tick;
+    }
+    s.last_cycles = total;
+    total
 }
 
 /// Read the current 64-bit monotonic cycle timestamp (tick + SysTick CVR).
@@ -958,7 +972,12 @@ pub fn tick_count() -> u32 {
 pub fn set_tick_count(val: u32) {
     crit::with_crit(|cs| {
         // SAFETY: Protected by `CritSec`.
-        unsafe { SCHED.get_mut(cs).tick_count = val };
+        let s = unsafe { SCHED.get_mut(cs) };
+        s.tick_count = val;
+        s.tick_count_64 = (s.tick_count_64 & !0xFFFF_FFFF) | (val as u64);
+        s.latched_wrap = false;
+        s.last_cycles = 0;
+        let _ = arch::systick_countflag();
     });
 }
 
@@ -972,6 +991,9 @@ pub fn on_systick() {
         // SAFETY: Protected by `CritSec`.
         let s = unsafe { SCHED.get_mut(cs) };
         s.tick_count = s.tick_count.wrapping_add(1);
+        s.tick_count_64 += 1;
+        s.latched_wrap = false;
+        let _ = arch::systick_countflag();
         let now = s.tick_count;
 
         while let Some(id) = s.delay.pop_due(now) {
@@ -1206,7 +1228,11 @@ pub fn stats_snapshot(out: &mut [TaskStat; config::MAX_TASKS]) -> usize {
     for i in 0..count {
         sum_cycles += out[i].run_cycles;
     }
-    let denom = sum_cycles.max(total_cycles).max(1);
+    assert_eq!(
+        sum_cycles, total_cycles,
+        "per-task run_cycles do not sum to elapsed cycles"
+    );
+    let denom = total_cycles.max(1);
 
     for i in 0..count {
         let (canary_addr, stack_top) = stack_ranges[i];
@@ -1275,12 +1301,56 @@ pub fn print_cpu_stats() {
     }
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct DeadlockEntry {
+    pub id: usize,
+    pub state: TaskState,
+    pub wait_obj: WaitObject,
+    pub mutex_owner: Option<usize>,
+}
+
+impl DeadlockEntry {
+    pub const fn empty() -> Self {
+        Self {
+            id: 0,
+            state: TaskState::Dormant,
+            wait_obj: WaitObject::None,
+            mutex_owner: None,
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
-struct DeadlockEntry {
-    id: usize,
-    state: TaskState,
-    wait_obj: WaitObject,
-    mutex_owner: Option<usize>,
+pub struct DeadlockReport {
+    pub count: u32,
+    pub len: usize,
+    pub entries: [DeadlockEntry; config::MAX_TASKS],
+}
+
+impl DeadlockReport {
+    pub const fn empty() -> Self {
+        Self {
+            count: 0,
+            len: 0,
+            entries: [DeadlockEntry::empty(); config::MAX_TASKS],
+        }
+    }
+}
+
+/// Return how many possible-deadlock reports have been recorded.
+pub fn deadlock_report_count() -> u32 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).last_deadlock.count }
+    })
+}
+
+/// Return the most recent recorded possible-deadlock report.
+pub fn last_deadlock_report() -> DeadlockReport {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).last_deadlock }
+    })
 }
 
 /// Called from `idle_task` before `wfi`. Prints a possible-deadlock report
@@ -1292,12 +1362,7 @@ fn check_possible_deadlock() {
         return;
     }
 
-    let mut entries = [DeadlockEntry {
-        id: 0,
-        state: TaskState::Dormant,
-        wait_obj: WaitObject::None,
-        mutex_owner: None,
-    }; config::MAX_TASKS];
+    let mut entries = [DeadlockEntry::empty(); config::MAX_TASKS];
 
     let (triggered, entry_count) = crit::with_crit(|cs| {
         // SAFETY: Protected by `CritSec`.
@@ -1353,6 +1418,9 @@ fn check_possible_deadlock() {
             return (false, 0);
         }
         s.deadlock_reported = true;
+        s.last_deadlock.count += 1;
+        s.last_deadlock.len = n;
+        s.last_deadlock.entries = entries;
         (true, n)
     });
 

@@ -114,6 +114,14 @@ pub fn systick_pending() -> bool {
     unsafe { (SCB_ICSR.read_volatile() & (1 << 26)) != 0 }
 }
 
+/// Read and clear `SYST_CSR.COUNTFLAG` (bit 16: true if SysTick wrapped to 0
+/// since the last `SYST_CSR` read).
+#[inline]
+pub fn systick_countflag() -> bool {
+    // SAFETY: Reading `SYST_CSR` atomically returns and clears `COUNTFLAG`.
+    unsafe { (SYST_CSR.read_volatile() & (1 << 16)) != 0 }
+}
+
 /// Stop SysTick (useful once a test finishes).
 pub fn stop_systick() {
     // SAFETY: Disabling SysTick via `SYST_CSR` is always valid in privileged mode.
