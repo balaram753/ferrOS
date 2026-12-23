@@ -72,10 +72,11 @@ pub fn register_irq0(cb: fn()) {
 /// Software-pend NVIC IRQ 0 via `NVIC_ISPR0`.
 pub fn pend_irq0() {
     const NVIC_ISPR0: *mut u32 = 0xE000_E200 as *mut u32;
-    // SAFETY: Writing bit 0 of `NVIC_ISPR0` pends IRQ 0.
+    // SAFETY: Writing bit 0 of `NVIC_ISPR0` pends IRQ 0. `nomem` is omitted
+    // so prior memory writes are visible before the ISR runs.
     unsafe {
         NVIC_ISPR0.write_volatile(1 << 0);
-        core::arch::asm!("dsb", "isb", options(nomem, nostack));
+        core::arch::asm!("dsb", "isb", options(nostack));
     }
 }
 
@@ -207,7 +208,8 @@ pub unsafe extern "C" fn Reset_Handler() -> ! {
 
         // Mask interrupts until `start_first_task()` clears PRIMASK right before SVC,
         // guaranteeing PendSV cannot run before PSP is valid.
-        core::arch::asm!("cpsid i", options(nomem, nostack));
+        // `nomem` is omitted so `.data`/`.bss` init cannot be reordered past it.
+        core::arch::asm!("cpsid i", options(nostack));
 
         // Explicitly set CCR.STKALIGN (bit 9) for 8-byte exception stack alignment.
         let ccr = SCB_CCR.read_volatile();

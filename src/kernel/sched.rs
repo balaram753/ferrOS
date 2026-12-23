@@ -127,9 +127,26 @@ static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
 static IDLE_STACK: StaticStack<512> = StaticStack::new();
 static IDLE_ITERATIONS: AtomicU32 = AtomicU32::new(0);
 
-/// Return true once `sched::start()` has launched the first task.
+/// Return true once `SVC` has launched the first task.
 pub fn is_started() -> bool {
     SCHEDULER_STARTED.load(Ordering::Acquire)
+}
+
+/// Called inside `SVCall_Handler` to mark the scheduler started and select the
+/// highest-priority ready task (including any task woken by an IRQ that fired
+/// when `cpsie i` unmasked interrupts before `svc #0`).
+pub(crate) fn pick_first_task_from_svc() -> u32 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let hp = s.ready.highest_ready().expect("no ready tasks");
+        let first = s.ready.pop_front(hp).unwrap() as usize;
+        s.current = first;
+        s.tasks[first].state = TaskState::Running;
+        s.tasks[first].switch_count = 1;
+        SCHEDULER_STARTED.store(true, Ordering::Release);
+        s.tasks[first].sp
+    })
 }
 
 /// Return how many times the idle loop has executed `wfi`.
@@ -152,9 +169,10 @@ extern "C" fn idle_task(_arg: usize) -> ! {
 fn sync_barrier() {
     #[cfg(target_arch = "arm")]
     // SAFETY: Memory/instruction barriers ensure a pended PendSV executes
-    // before returning when interrupts are enabled.
+    // before returning when interrupts are enabled. `nomem` is omitted so the
+    // compiler cannot reorder memory accesses across the context-switch point.
     unsafe {
-        core::arch::asm!("dsb", "isb", options(nomem, nostack));
+        core::arch::asm!("dsb", "isb", options(nostack));
     }
 }
 
@@ -509,7 +527,8 @@ fn recalculate_priority_chain(s: &mut Scheduler, start_id: usize) -> bool {
     need_preempt
 }
 
-/// Create the idle task at priority 31 and start the highest-priority ready task via `SVC`.
+/// Create the idle task at priority 31 and launch the highest-priority ready
+/// task via `SVC`.
 pub fn start() -> ! {
     arch::set_exception_priorities();
     create_task_internal(
@@ -521,19 +540,7 @@ pub fn start() -> ! {
         false,
     );
 
-    let first_sp = crit::with_crit(|cs| {
-        // SAFETY: Protected by `CritSec`.
-        let s = unsafe { SCHED.get_mut(cs) };
-        let hp = s.ready.highest_ready().expect("no ready tasks");
-        let first = s.ready.pop_front(hp).unwrap() as usize;
-        s.current = first;
-        s.tasks[first].state = TaskState::Running;
-        s.tasks[first].switch_count = 1;
-        s.tasks[first].sp
-    });
-
-    SCHEDULER_STARTED.store(true, Ordering::Release);
-    arch::start_first_task(first_sp);
+    arch::start_first_task();
 }
 
 /// Called by `PendSV_Handler`. Saves `outgoing_sp` and selects the next task.
@@ -628,6 +635,21 @@ pub fn block_current(deadline: Option<u32>) -> WakeReason {
     block_on_wait_queue(None, deadline)
 }
 
+/// Panic if the caller is in an ISR, inside a critical section, or the idle task.
+pub(crate) fn assert_can_block() {
+    assert!(!arch::in_isr(), "cannot block/sleep inside an ISR");
+    assert!(
+        !arch::is_primask_set(),
+        "cannot block/sleep inside a critical section"
+    );
+    let is_idle = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        s.tasks[s.current].is_idle
+    });
+    assert!(!is_idle, "idle task cannot block/sleep");
+}
+
 /// Prepare to block the currently running task on `wq` inside an existing
 /// critical section, so checking a condition and joining `wq` are atomic.
 pub(crate) fn prepare_block_in_crit(
@@ -709,16 +731,12 @@ pub fn is_in_delay_list(id: usize) -> bool {
 /// Panics if `ticks > 2^31 - 2` (since `ticks + 1` must fit in `2^31 - 1`),
 /// or if called from an ISR, critical section, or idle task.
 pub fn sleep(ticks: u32) {
+    assert_can_block();
     assert!(
         ticks <= MAX_DELAY_TICKS - 1,
         "sleep duration exceeds 2^31 - 2"
     );
     if ticks == 0 {
-        assert!(!arch::in_isr(), "cannot sleep inside an ISR");
-        assert!(
-            !arch::is_primask_set(),
-            "cannot sleep inside a critical section"
-        );
         yield_now();
         return;
     }
@@ -736,14 +754,10 @@ pub fn sleep(ticks: u32) {
 /// or `false` if the deadline was already missed (in which case it does not
 /// block and resets `*last_wake = now` to prevent a burst of catch-up wakes).
 pub fn sleep_until(last_wake: &mut u32, period: u32) -> bool {
+    assert_can_block();
     assert!(
         period > 0 && period <= MAX_DELAY_TICKS,
         "period must be in 1..=MAX_DELAY_TICKS"
-    );
-    assert!(!arch::in_isr(), "cannot sleep_until inside an ISR");
-    assert!(
-        !arch::is_primask_set(),
-        "cannot sleep_until inside a critical section"
     );
 
     let next_wake = last_wake.wrapping_add(period);

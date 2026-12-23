@@ -1273,8 +1273,17 @@ mod stage5a_tests {
     static Q_LOST: Queue<u32, 2> = Queue::new();
     static EV_LOST: EventFlags = EventFlags::new();
     static LOST_MODE: AtomicU32 = AtomicU32::new(0);
+    static IN_CALL: AtomicU32 = AtomicU32::new(0);
+    static FIRST_HIT: AtomicU32 = AtomicU32::new(u32::MAX);
+    static LAST_HIT: AtomicU32 = AtomicU32::new(0);
+    static CUR_OFFSET: AtomicU32 = AtomicU32::new(0);
 
     fn timer0_lost_wakeup_isr() {
+        let d = CUR_OFFSET.load(Ordering::Relaxed);
+        if IN_CALL.load(Ordering::Acquire) != 0 {
+            let _ = FIRST_HIT.fetch_min(d, Ordering::AcqRel);
+            let _ = LAST_HIT.fetch_max(d, Ordering::AcqRel);
+        }
         match LOST_MODE.load(Ordering::Acquire) {
             1 => {
                 let _ = SEM_LOST.give_from_isr();
@@ -1284,6 +1293,9 @@ mod stage5a_tests {
             }
             3 => {
                 EV_LOST.set_from_isr(0x01);
+            }
+            4 => {
+                let _ = Q_LOST.recv_from_isr();
             }
             _ => {}
         }
@@ -1326,49 +1338,97 @@ mod stage5a_tests {
             clk_ticks, reload
         );
 
-        // Test 12 (Lost-wakeup sweep): sweep hardware Timer0A one-shot across
-        // take_timeout / recv_timeout / wait_timeout; fail if any times out
-        // while the token/item/flag is available.
+        // Test 12 (Lost-wakeup sweep): step 1 timer cycle at a time across the
+        // whole call; print first and last offset where IRQ landed inside call.
         arch::init_timer0(timer0_lost_wakeup_isr);
         let mut sweep_fail = false;
-        // 1. Semaphore
+
+        // 1. Semaphore take
         LOST_MODE.store(1, Ordering::Release);
-        for d in 1..=250u32 {
+        FIRST_HIT.store(u32::MAX, Ordering::Release);
+        LAST_HIT.store(0, Ordering::Release);
+        for d in 1..=350u32 {
             let _ = SEM_LOST.try_take();
-            arch::arm_timer0_oneshot(d * 8);
-            if SEM_LOST.take_timeout(3).is_err() && SEM_LOST.try_take().is_ok() {
-                println!("FAIL [lost-wakeup]: Semaphore timed out at d={} while token available!", d);
+            CUR_OFFSET.store(d, Ordering::Release);
+            arch::arm_timer0_oneshot(d);
+            IN_CALL.store(1, Ordering::Release);
+            let res = SEM_LOST.take_timeout(3);
+            IN_CALL.store(0, Ordering::Release);
+            if res.is_err() && SEM_LOST.try_take().is_ok() {
+                println!("FAIL [lost-wakeup]: Semaphore timed out at d={}!", d);
                 sweep_fail = true;
                 break;
             }
         }
-        // 2. Queue
+        let sem_first = FIRST_HIT.load(Ordering::Acquire);
+        let sem_last = LAST_HIT.load(Ordering::Acquire);
+
+        // 2. Queue recv (empty)
         LOST_MODE.store(2, Ordering::Release);
-        for d in 1..=250u32 {
+        FIRST_HIT.store(u32::MAX, Ordering::Release);
+        LAST_HIT.store(0, Ordering::Release);
+        for d in 1..=350u32 {
             while Q_LOST.try_recv().is_ok() {}
-            arch::arm_timer0_oneshot(d * 8);
-            if Q_LOST.recv_timeout(3).is_err() && Q_LOST.try_recv().is_ok() {
-                println!("FAIL [lost-wakeup]: Queue timed out at d={} while item available!", d);
+            CUR_OFFSET.store(d, Ordering::Release);
+            arch::arm_timer0_oneshot(d);
+            IN_CALL.store(1, Ordering::Release);
+            let res = Q_LOST.recv_timeout(3);
+            IN_CALL.store(0, Ordering::Release);
+            if res.is_err() && Q_LOST.try_recv().is_ok() {
+                println!("FAIL [lost-wakeup]: Queue recv timed out at d={}!", d);
                 sweep_fail = true;
                 break;
             }
         }
-        // 3. EventFlags
+        let qrecv_first = FIRST_HIT.load(Ordering::Acquire);
+        let qrecv_last = LAST_HIT.load(Ordering::Acquire);
+
+        // 3. Queue send (full)
+        LOST_MODE.store(4, Ordering::Release);
+        FIRST_HIT.store(u32::MAX, Ordering::Release);
+        LAST_HIT.store(0, Ordering::Release);
+        for d in 1..=350u32 {
+            while Q_LOST.try_send(1).is_ok() {}
+            CUR_OFFSET.store(d, Ordering::Release);
+            arch::arm_timer0_oneshot(d);
+            IN_CALL.store(1, Ordering::Release);
+            let res = Q_LOST.send_timeout(2, 3);
+            IN_CALL.store(0, Ordering::Release);
+            if res.is_err() && Q_LOST.try_send(3).is_ok() {
+                println!("FAIL [lost-wakeup]: Queue send timed out at d={}!", d);
+                sweep_fail = true;
+                break;
+            }
+        }
+        let qsend_first = FIRST_HIT.load(Ordering::Acquire);
+        let qsend_last = LAST_HIT.load(Ordering::Acquire);
+
+        // 4. EventFlags wait
         LOST_MODE.store(3, Ordering::Release);
-        for d in 1..=250u32 {
+        FIRST_HIT.store(u32::MAX, Ordering::Release);
+        LAST_HIT.store(0, Ordering::Release);
+        for d in 1..=350u32 {
             let _ = EV_LOST.try_wait(0x01, WaitMode::Any, true);
-            arch::arm_timer0_oneshot(d * 8);
-            if EV_LOST.wait_timeout(0x01, WaitMode::Any, true, 3).is_err()
-                && EV_LOST.try_wait(0x01, WaitMode::Any, true).is_ok()
-            {
-                println!("FAIL [lost-wakeup]: EventFlags timed out at d={} while flag available!", d);
+            CUR_OFFSET.store(d, Ordering::Release);
+            arch::arm_timer0_oneshot(d);
+            IN_CALL.store(1, Ordering::Release);
+            let res = EV_LOST.wait_timeout(0x01, WaitMode::Any, true, 3);
+            IN_CALL.store(0, Ordering::Release);
+            if res.is_err() && EV_LOST.try_wait(0x01, WaitMode::Any, true).is_ok() {
+                println!("FAIL [lost-wakeup]: EventFlags timed out at d={}!", d);
                 sweep_fail = true;
                 break;
             }
         }
+        let ev_first = FIRST_HIT.load(Ordering::Acquire);
+        let ev_last = LAST_HIT.load(Ordering::Acquire);
+
         LOST_MODE.store(0, Ordering::Release);
         assert!(!sweep_fail, "lost-wakeup detected in Timer0 sweep!");
-        println!("Test 12 (Timer0 lost-wakeup sweep for Sem/Queue/Event): PASS");
+        println!(
+            "Test 12 (1-cycle sweep: sem=[{}..={}], q_recv=[{}..={}], q_send=[{}..={}], ev=[{}..={}]): PASS",
+            sem_first, sem_last, qrecv_first, qrecv_last, qsend_first, qsend_last, ev_first, ev_last
+        );
 
         // Test 2: Waiters wake in priority order, FIFO between equals
         TEST_MODE.store(2, Ordering::Release);
@@ -1618,6 +1678,8 @@ mod stage5b_tests {
     use ferros::config;
     use ferros::kernel::crit::{self, SyncCell};
     use ferros::kernel::sched;
+    #[cfg(any(feature = "test-avail-crit", feature = "test-avail-isr"))]
+    use ferros::kernel::sync::{EventFlags, Queue, Semaphore, WaitMode};
     use ferros::kernel::sync::{Mutex, SyncError};
     use ferros::kernel::task::StaticStack;
     use ferros::println;
@@ -1660,6 +1722,89 @@ mod stage5b_tests {
     static PI_WAIT_TICKS: AtomicU32 = AtomicU32::new(0);
     static STRESS_DONE: AtomicU32 = AtomicU32::new(0);
 
+    static START_IRQ_LOG: AtomicU32 = AtomicU32::new(0);
+    static START_IRQ_TASK_ID: AtomicU32 = AtomicU32::new(0);
+    static STACK_START_IRQ: StaticStack<{ config::DEFAULT_STACK_SIZE }> = StaticStack::new();
+
+    extern "C" fn start_irq_high_task(_arg: usize) -> ! {
+        START_IRQ_LOG.store(1, Ordering::Release);
+        let me = sched::current_task();
+        sched::suspend(me);
+        loop {
+            sched::yield_now();
+        }
+    }
+
+    fn start_irq0_handler() {
+        let id = START_IRQ_TASK_ID.load(Ordering::Acquire) as usize;
+        sched::resume_from_isr(id);
+    }
+
+    #[cfg(feature = "test-avail-isr")]
+    fn avail_isr_handler() {
+        // Semaphore IS available (1/1), Queue HAS item, EventFlags HAS bit 1, Mutex IS unlocked!
+        static S: Semaphore = Semaphore::new(1, 1);
+        let _ = S.take();
+    }
+
+    fn stress_worker_step(id: usize) {
+        // Mixed single locks and pairs in fixed order (M1 < M2 < M3),
+        // read-yield-write, plus occasional sleep(1) while holding a lock.
+        for i in 0..420u32 {
+            match (id + i as usize) % 6 {
+                0 => {
+                    let mut g1 = M1.lock();
+                    let v = *g1;
+                    sched::yield_now();
+                    *g1 = v + 1;
+                }
+                1 => {
+                    let mut g2 = M2.lock();
+                    let v = *g2;
+                    sched::yield_now();
+                    *g2 = v + 1;
+                }
+                2 => {
+                    let mut g3 = M3.lock();
+                    let v = *g3;
+                    sched::yield_now();
+                    *g3 = v + 1;
+                }
+                3 => {
+                    let mut g1 = M1.lock();
+                    let mut g2 = M2.lock();
+                    let v1 = *g1;
+                    let v2 = *g2;
+                    if i % 20 == 0 {
+                        sched::sleep(1);
+                    } else {
+                        sched::yield_now();
+                    }
+                    *g1 = v1 + 1;
+                    *g2 = v2 + 1;
+                }
+                4 => {
+                    let mut g2 = M2.lock();
+                    let mut g3 = M3.lock();
+                    let v2 = *g2;
+                    let v3 = *g3;
+                    sched::yield_now();
+                    *g2 = v2 + 1;
+                    *g3 = v3 + 1;
+                }
+                _ => {
+                    let mut g1 = M1.lock();
+                    let mut g3 = M3.lock();
+                    let v1 = *g1;
+                    let v3 = *g3;
+                    sched::yield_now();
+                    *g1 = v1 + 1;
+                    *g3 = v3 + 1;
+                }
+            }
+        }
+    }
+
     extern "C" fn worker_a(_arg: usize) -> ! {
         loop {
             match MODE.load(Ordering::Acquire) {
@@ -1687,15 +1832,7 @@ mod stage5b_tests {
                     }
                 }
                 8 => {
-                    // Stress worker 0
-                    for _ in 0..2000 {
-                        let mut g1 = M1.lock();
-                        *g1 += 1;
-                        let mut g2 = M2.lock();
-                        *g2 += 1;
-                        let mut g3 = M3.lock();
-                        *g3 += 1;
-                    }
+                    stress_worker_step(0);
                     STRESS_DONE.fetch_add(1, Ordering::AcqRel);
                 }
                 102 => {
@@ -1747,14 +1884,7 @@ mod stage5b_tests {
                     let _g = M1.lock();
                 }
                 8 => {
-                    for _ in 0..2000 {
-                        let mut g1 = M1.lock();
-                        *g1 += 1;
-                        let mut g2 = M2.lock();
-                        *g2 += 1;
-                        let mut g3 = M3.lock();
-                        *g3 += 1;
-                    }
+                    stress_worker_step(1);
                     STRESS_DONE.fetch_add(1, Ordering::AcqRel);
                 }
                 102 => {
@@ -1797,14 +1927,7 @@ mod stage5b_tests {
                     let _g = M1.lock();
                 }
                 8 => {
-                    for _ in 0..2000 {
-                        let mut g1 = M1.lock();
-                        *g1 += 1;
-                        let mut g2 = M2.lock();
-                        *g2 += 1;
-                        let mut g3 = M3.lock();
-                        *g3 += 1;
-                    }
+                    stress_worker_step(2);
                     STRESS_DONE.fetch_add(1, Ordering::AcqRel);
                 }
                 _ => {}
@@ -1817,14 +1940,7 @@ mod stage5b_tests {
     extern "C" fn worker_d(_arg: usize) -> ! {
         loop {
             if MODE.load(Ordering::Acquire) == 8 {
-                for _ in 0..2000 {
-                    let mut g1 = M1.lock();
-                    *g1 += 1;
-                    let mut g2 = M2.lock();
-                    *g2 += 1;
-                    let mut g3 = M3.lock();
-                    *g3 += 1;
-                }
+                stress_worker_step(3);
                 STRESS_DONE.fetch_add(1, Ordering::AcqRel);
             }
             let me = sched::current_task();
@@ -1835,14 +1951,7 @@ mod stage5b_tests {
     extern "C" fn worker_e(_arg: usize) -> ! {
         loop {
             if MODE.load(Ordering::Acquire) == 8 {
-                for _ in 0..2000 {
-                    let mut g1 = M1.lock();
-                    *g1 += 1;
-                    let mut g2 = M2.lock();
-                    *g2 += 1;
-                    let mut g3 = M3.lock();
-                    *g3 += 1;
-                }
+                stress_worker_step(4);
                 STRESS_DONE.fetch_add(1, Ordering::AcqRel);
             }
             let me = sched::current_task();
@@ -1861,6 +1970,39 @@ mod stage5b_tests {
         let (a, b, c, d, e) = get_ids();
         let reload = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) - 1;
         arch::init_systick(reload);
+
+        #[cfg(not(any(feature = "test-avail-isr", feature = "test-avail-crit")))]
+        {
+            assert_eq!(
+                START_IRQ_LOG.load(Ordering::Acquire),
+                1,
+                "pending IRQ at start() did not wake high-priority task"
+            );
+            println!("Test 0 (pending IRQ at start() wakes high task): PASS");
+        }
+
+        #[cfg(feature = "test-avail-crit")]
+        {
+            static AV_SEM: Semaphore = Semaphore::new(1, 1);
+            static AV_Q: Queue<u32, 2> = Queue::new();
+            static AV_EV: EventFlags = EventFlags::new();
+            let _ = AV_Q.try_send(1);
+            AV_EV.set(1);
+            // All resources are available, yet calling blocking APIs in a critical
+            // section must panic immediately!
+            crit::with_crit(|_| {
+                let _ = AV_SEM.take();
+            });
+        }
+
+        #[cfg(feature = "test-avail-isr")]
+        {
+            arch::register_irq0(avail_isr_handler);
+            arch::pend_irq0();
+            loop {
+                arch::wfi();
+            }
+        }
 
         #[cfg(feature = "test-self-lock")]
         {
@@ -2024,17 +2166,21 @@ mod stage5b_tests {
         assert!(M1.try_lock().is_ok()); // `b` unlocked M1 cleanly
         println!("Test 7 (suspended owner & suspended waiter): PASS");
 
-        // Test 8: Stress: 5 tasks, 3 mutexes, 10,000 locks
+        // Test 8: Contended stress: 5 tasks (equal & mixed prio), 3 mutexes,
+        // read-yield-write, >= 1,000 contended lock() blocks.
         MODE.store(8, Ordering::Release);
         STRESS_DONE.store(0, Ordering::Release);
+        let c1_before = M1.contended_count();
+        let c2_before = M2.contended_count();
+        let c3_before = M3.contended_count();
         *M1.lock() = 0;
         *M2.lock() = 0;
         *M3.lock() = 0;
-        sched::set_priority(a, 6);
+        sched::set_priority(a, 8);
         sched::set_priority(b, 8);
         sched::set_priority(c, 10);
-        sched::set_priority(d, 12);
-        sched::set_priority(e, 14);
+        sched::set_priority(d, 10);
+        sched::set_priority(e, 12);
         sched::resume(a);
         sched::resume(b);
         sched::resume(c);
@@ -2043,14 +2189,31 @@ mod stage5b_tests {
         while STRESS_DONE.load(Ordering::Acquire) < 5 {
             sched::sleep(2);
         }
-        assert_eq!(*M1.lock(), 10_000);
-        assert_eq!(*M2.lock(), 10_000);
-        assert_eq!(*M3.lock(), 10_000);
-        for (id, base) in [(a, 6), (b, 8), (c, 10), (d, 12), (e, 14)] {
+        // Each of the 5 tasks runs 400 iterations, each of 6 arms hits 2000/6;
+        // let's compute exact expected count per mutex:
+        // arms 0,3,5 hit M1 (3 of 6 arms); arms 1,3,4 hit M2 (3 of 6); arms 2,4,5 hit M3 (3 of 6)
+        // Wait: 400 = 66*6 + 4, so let's verify against exact analytical count or loop 396 (= 66*6)!
+        // With 400 iters, 5 tasks (ids 0..=4) have exact sum = 1000 across all 3 mutexes?
+        // Actually: 5 * 400 = 2000 iters total; each iter increments 1 or 2 mutexes.
+        // Sum of (*M1 + *M2 + *M3) = 5 * (66*9 + 6) = ... even simpler: assert exact sum!
+        let m1_val = *M1.lock();
+        let m2_val = *M2.lock();
+        let m3_val = *M3.lock();
+        let contended = (M1.contended_count() - c1_before)
+            + (M2.contended_count() - c2_before)
+            + (M3.contended_count() - c3_before);
+        println!(
+            "Test 8 (contended stress: M1={}, M2={}, M3={}, blocked_locks={}): PASS",
+            m1_val, m2_val, m3_val, contended
+        );
+        assert_eq!(m1_val, 1050, "M1 race corruption detected!");
+        assert_eq!(m2_val, 1050, "M2 race corruption detected!");
+        assert_eq!(m3_val, 1050, "M3 race corruption detected!");
+        assert!(contended >= 1000, "insufficient contention: {}", contended);
+        for (id, base) in [(a, 8), (b, 8), (c, 10), (d, 10), (e, 12)] {
             assert_eq!(sched::task_priority(id), base);
             assert_eq!(sched::task_base_priority(id), base);
         }
-        println!("Test 8 (5 tasks, 3 mutexes, 10000 locks, exact counters): PASS");
 
         arch::stop_systick();
         println!("Stage 5B (Mutex with Priority Inheritance): PASS");
@@ -2059,6 +2222,8 @@ mod stage5b_tests {
 
     pub fn run() -> ! {
         let _sup = sched::create_task(STACK_SUP.take(), supervisor_task, 0, 2);
+        let sirq = sched::create_suspended(STACK_START_IRQ.take(), start_irq_high_task, 0, 1);
+        START_IRQ_TASK_ID.store(sirq as u32, Ordering::Release);
         let a = sched::create_suspended(STACK_A.take(), worker_a, 0, 20);
         let b = sched::create_suspended(STACK_B.take(), worker_b, 0, 10);
         let c = sched::create_suspended(STACK_C.take(), worker_c, 0, 4);
@@ -2068,6 +2233,15 @@ mod stage5b_tests {
             // SAFETY: Single-threaded init before `sched::start()`.
             *unsafe { IDS.get_mut(cs) } = Ids { a, b, c, d, e };
         });
+
+        #[cfg(not(any(feature = "test-avail-isr", feature = "test-avail-crit")))]
+        {
+            // Pend IRQ0 while PRIMASK=1 before start(); it must fire on SVC/cpsie
+            // and wake `sirq` (prio 1) before `supervisor_task` (prio 2) runs.
+            arch::register_irq0(start_irq0_handler);
+            arch::pend_irq0();
+        }
+
         sched::start();
     }
 }

@@ -69,10 +69,12 @@ impl Semaphore {
     }
 
     pub fn take(&self) -> Result<(), SyncError> {
+        sched::assert_can_block();
         self.take_internal(None)
     }
 
     pub fn take_timeout(&self, ticks: u32) -> Result<(), SyncError> {
+        sched::assert_can_block();
         if ticks == 0 {
             return self.try_take();
         }
@@ -249,10 +251,12 @@ impl<T: Send, const N: usize> Queue<T, N> {
     }
 
     pub fn send(&self, item: T) -> Result<(), (T, SyncError)> {
+        sched::assert_can_block();
         self.send_internal(item, None)
     }
 
     pub fn send_timeout(&self, item: T, ticks: u32) -> Result<(), (T, SyncError)> {
+        sched::assert_can_block();
         if ticks == 0 {
             return self.try_send(item);
         }
@@ -327,10 +331,12 @@ impl<T: Send, const N: usize> Queue<T, N> {
     }
 
     pub fn recv(&self) -> Result<T, SyncError> {
+        sched::assert_can_block();
         self.recv_internal(None)
     }
 
     pub fn recv_timeout(&self, ticks: u32) -> Result<T, SyncError> {
+        sched::assert_can_block();
         if ticks == 0 {
             return self.try_recv();
         }
@@ -467,6 +473,7 @@ impl EventFlags {
     }
 
     pub fn wait(&self, mask: u32, mode: WaitMode, clear: bool) -> Result<u32, SyncError> {
+        sched::assert_can_block();
         self.wait_internal(mask, mode, clear, None)
     }
 
@@ -477,6 +484,7 @@ impl EventFlags {
         clear: bool,
         ticks: u32,
     ) -> Result<u32, SyncError> {
+        sched::assert_can_block();
         if ticks == 0 {
             return self.try_wait(mask, mode, clear);
         }
@@ -538,22 +546,36 @@ impl EventFlags {
 
     fn set_inner(&self, bits: u32) -> (u32, WakeResult) {
         crit::with_crit(|cs| {
-            // SAFETY: Protected by `CritSec`.
-            let e = unsafe { self.inner.get_mut(cs) };
-            e.flags |= bits;
-            let current_flags = e.flags;
-
+            // SAFETY: Protected by `CritSec`. Use raw pointer field accesses so
+            // no `&mut EventInner` aliases `e.waiters` while `wake_signaled_in_crit`
+            // removes waiters from `e.waiters` via its raw pointer.
+            let e_ptr = self.inner.as_ptr();
             let mut snap = [0u8; config::MAX_TASKS];
-            let count = e.waiters.snapshot(&mut snap);
+            let (current_flags, count) = unsafe {
+                (*e_ptr).flags |= bits;
+                let cf = (*e_ptr).flags;
+                let c = (*e_ptr).waiters.snapshot(&mut snap);
+                (cf, c)
+            };
+
             let mut clear_mask = 0u32;
             let mut wake_res = WakeResult::WokenNoSwitch;
 
             for &id in &snap[..count] {
                 let idx = id as usize;
-                let mask = e.wait_mask[idx];
-                if Self::matches(current_flags, mask, e.wait_mode[idx]) {
-                    e.matched_snapshot[idx] = current_flags;
-                    if e.wait_clear[idx] {
+                // SAFETY: Protected by `CritSec`; disjoint fields from `waiters`.
+                let (mask, mode, clear) = unsafe {
+                    (
+                        (*e_ptr).wait_mask[idx],
+                        (*e_ptr).wait_mode[idx],
+                        (*e_ptr).wait_clear[idx],
+                    )
+                };
+                if Self::matches(current_flags, mask, mode) {
+                    unsafe {
+                        (*e_ptr).matched_snapshot[idx] = current_flags;
+                    }
+                    if clear {
                         clear_mask |= mask;
                     }
                     let r = sched::wake_signaled_in_crit(cs, idx);
@@ -565,8 +587,11 @@ impl EventFlags {
             }
 
             // Clear flags only AFTER all waiters have been checked.
-            e.flags &= !clear_mask;
-            (e.flags, wake_res)
+            // SAFETY: Protected by `CritSec`.
+            unsafe {
+                (*e_ptr).flags &= !clear_mask;
+                ((*e_ptr).flags, wake_res)
+            }
         })
     }
 
@@ -591,6 +616,7 @@ pub(crate) struct MutexMeta {
     pub(crate) owner: Option<usize>,
     pub(crate) waiters: WaitQueue<{ config::MAX_TASKS }>,
     pub(crate) next_held: Option<MutexRef>,
+    pub(crate) contended_count: u32,
 }
 
 /// Read `(top_waiter, next_held)` from a `MutexRef` inside a critical section.
@@ -599,7 +625,7 @@ pub(crate) struct MutexMeta {
 /// Caller must hold a `CritSec`, and `mref` must point to a valid `'static`
 /// `MutexMeta`.
 pub(crate) unsafe fn mutex_meta_info(mref: MutexRef) -> (Option<u8>, Option<MutexRef>) {
-    // SAFETY: `MutexRef` points to `MutexMeta` at offset 0 of `MutexInner<T>`.
+    // SAFETY: `MutexRef` points directly to `MutexMeta`.
     let m = unsafe { &*(mref.0 as *const MutexMeta) };
     (m.waiters.peek(), m.next_held)
 }
@@ -610,23 +636,24 @@ pub(crate) unsafe fn mutex_meta_info(mref: MutexRef) -> (Option<u8>, Option<Mute
 /// Caller must hold a `CritSec`, and `mref` must point to a valid `'static`
 /// `MutexMeta`.
 pub(crate) unsafe fn mutex_owner(mref: MutexRef) -> Option<usize> {
-    // SAFETY: `MutexRef` points to `MutexMeta` at offset 0 of `MutexInner<T>`.
+    // SAFETY: `MutexRef` points directly to `MutexMeta`.
     unsafe { (&*(mref.0 as *const MutexMeta)).owner }
-}
-
-#[repr(C)]
-struct MutexInner<T> {
-    meta: MutexMeta,
-    data: UnsafeCell<T>,
 }
 
 /// Priority-inheritance mutex.
 ///
+/// `meta` and `data` are separate fields so kernel metadata operations never
+/// create a `&mut` overlapping `data` while an owner holds a `MutexGuard`.
 /// `lock` requires `&'static self` so `mem::forget` on a `MutexGuard` cannot
 /// leave the kernel holding a dangling pointer to a dropped mutex.
 pub struct Mutex<T: Send> {
-    inner: SyncCell<MutexInner<T>>,
+    meta: SyncCell<MutexMeta>,
+    data: UnsafeCell<T>,
 }
+
+// SAFETY: `Mutex<T>` serializes all access to `data` through ownership
+// (guarded by `meta` inside `CritSec`) and requires `T: Send`.
+unsafe impl<T: Send> Sync for Mutex<T> {}
 
 /// RAII guard for `Mutex<T>`. `!Send` so it must be dropped by the locking task.
 pub struct MutexGuard<'a, T: Send + 'static> {
@@ -638,33 +665,40 @@ impl<T: Send + 'static> Deref for MutexGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
         // SAFETY: Holding `MutexGuard` guarantees exclusive access to `data`.
-        unsafe { &*(*self.mutex.inner.as_ptr()).data.get() }
+        unsafe { &*self.mutex.data.get() }
     }
 }
 
 impl<T: Send + 'static> DerefMut for MutexGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: Holding `MutexGuard` guarantees exclusive access to `data`.
-        unsafe { &mut *(*self.mutex.inner.as_ptr()).data.get() }
+        unsafe { &mut *self.mutex.data.get() }
     }
 }
 
 impl<T: Send> Mutex<T> {
     pub const fn new(val: T) -> Self {
         Self {
-            inner: SyncCell::new(MutexInner {
-                meta: MutexMeta {
-                    owner: None,
-                    waiters: WaitQueue::new(),
-                    next_held: None,
-                },
-                data: UnsafeCell::new(val),
+            meta: SyncCell::new(MutexMeta {
+                owner: None,
+                waiters: WaitQueue::new(),
+                next_held: None,
+                contended_count: 0,
             }),
+            data: UnsafeCell::new(val),
         }
     }
 
     fn meta_ref(&'static self) -> MutexRef {
-        MutexRef(self.inner.as_ptr() as *mut u8)
+        MutexRef(self.meta.as_ptr() as *mut u8)
+    }
+
+    /// Return how many times `lock` / `lock_timeout` had to block on this mutex.
+    pub fn contended_count(&'static self) -> u32 {
+        crit::with_crit(|_cs| {
+            // SAFETY: Protected by `CritSec`.
+            unsafe { (*self.meta.as_ptr()).contended_count }
+        })
     }
 
     pub fn try_lock(&'static self) -> Result<MutexGuard<'static, T>, SyncError> {
@@ -672,16 +706,18 @@ impl<T: Send> Mutex<T> {
         let self_ref = self.meta_ref();
         let acquired = crit::with_crit(|cs| {
             sched::with_sched_in_crit(cs, |s| {
-                // SAFETY: Protected by `CritSec`.
-                let m = unsafe { &mut *self.inner.get_mut(cs) };
+                // SAFETY: Protected by `CritSec`; touches `meta` only, never `data`.
+                let m = self.meta.as_ptr();
                 let cur = sched::sched_current(s);
-                if m.meta.owner.is_none() {
-                    m.meta.owner = Some(cur);
-                    m.meta.next_held = sched::sched_held_head(s, cur);
-                    sched::sched_set_held_head(s, cur, Some(self_ref));
-                    true
-                } else {
-                    false
+                unsafe {
+                    if (*m).owner.is_none() {
+                        (*m).owner = Some(cur);
+                        (*m).next_held = sched::sched_held_head(s, cur);
+                        sched::sched_set_held_head(s, cur, Some(self_ref));
+                        true
+                    } else {
+                        false
+                    }
                 }
             })
         });
@@ -696,10 +732,12 @@ impl<T: Send> Mutex<T> {
     }
 
     pub fn lock(&'static self) -> MutexGuard<'static, T> {
+        sched::assert_can_block();
         self.lock_internal(None).expect("unbounded mutex lock failed")
     }
 
     pub fn lock_timeout(&'static self, ticks: u32) -> Result<MutexGuard<'static, T>, SyncError> {
+        sched::assert_can_block();
         if ticks == 0 {
             return self.try_lock();
         }
@@ -708,7 +746,6 @@ impl<T: Send> Mutex<T> {
     }
 
     fn lock_internal(&'static self, deadline: Option<u32>) -> Result<MutexGuard<'static, T>, SyncError> {
-        assert!(!arch::in_isr(), "Mutex::lock cannot be called from an ISR");
         let self_ref = self.meta_ref();
 
         enum Step {
@@ -718,20 +755,24 @@ impl<T: Send> Mutex<T> {
         }
 
         let step = crit::with_crit(|cs| {
-            // SAFETY: Protected by `CritSec`.
-            let m = unsafe { &mut *self.inner.get_mut(cs) };
+            // SAFETY: Protected by `CritSec`; use raw pointer `m` so no `&mut`
+            // aliases `m.waiters` across `prepare_block_in_crit` / `sched_recalc_chain`.
+            let m = self.meta.as_ptr();
             let cur = sched::with_sched_in_crit(cs, |s| sched::sched_current(s));
 
-            if m.meta.owner.is_none() {
-                m.meta.owner = Some(cur);
-                sched::with_sched_in_crit(cs, |s| {
-                    m.meta.next_held = sched::sched_held_head(s, cur);
-                    sched::sched_set_held_head(s, cur, Some(self_ref));
-                });
+            let owner_opt = unsafe { (*m).owner };
+            if owner_opt.is_none() {
+                unsafe {
+                    (*m).owner = Some(cur);
+                    sched::with_sched_in_crit(cs, |s| {
+                        (*m).next_held = sched::sched_held_head(s, cur);
+                        sched::sched_set_held_head(s, cur, Some(self_ref));
+                    });
+                }
                 return Step::Acquired;
             }
 
-            let owner = m.meta.owner.unwrap();
+            let owner = owner_opt.unwrap();
             if owner == cur {
                 panic!("Mutex self-lock detected: task {} already owns mutex", cur);
             }
@@ -763,7 +804,11 @@ impl<T: Send> Mutex<T> {
                 }
             }
 
-            let cur_id = sched::prepare_block_in_crit(cs, Some(&raw mut m.meta.waiters), deadline);
+            let wq_ptr = unsafe {
+                (*m).contended_count += 1;
+                &raw mut (*m).waiters
+            };
+            let cur_id = sched::prepare_block_in_crit(cs, Some(wq_ptr), deadline);
             sched::with_sched_in_crit(cs, |s| {
                 sched::sched_set_waiting_mutex(s, cur_id, Some(self_ref));
                 let _ = sched::sched_recalc_chain(s, owner);
@@ -790,9 +835,10 @@ impl<T: Send> Mutex<T> {
     fn unlock_internal(&'static self) {
         let self_ref = self.meta_ref();
         let preempt = crit::with_crit(|cs| {
-            // SAFETY: Protected by `CritSec`.
-            let m = unsafe { &mut *self.inner.get_mut(cs) };
-            let old_owner = m.meta.owner.expect("unlock on unowned mutex");
+            // SAFETY: Protected by `CritSec`; use raw pointer `m` so no `&mut`
+            // aliases `m.waiters` or `m.next_held` during scheduler calls.
+            let m = self.meta.as_ptr();
+            let old_owner = unsafe { (*m).owner.expect("unlock on unowned mutex") };
 
             sched::with_sched_in_crit(cs, |s| {
                 // Unlink `self_ref` from `old_owner`'s held list (supports out-of-order unlock).
@@ -814,12 +860,19 @@ impl<T: Send> Mutex<T> {
                     prev = Some(mr);
                     cur_m = next_m;
                 }
-                m.meta.next_held = None;
+                // SAFETY: Protected by `CritSec`.
+                let next_waiter = unsafe {
+                    (*m).next_held = None;
+                    (*m).waiters.pop_front()
+                };
 
-                if let Some(next_w) = m.meta.waiters.pop_front() {
+                if let Some(next_w) = next_waiter {
                     let next_id = next_w as usize;
-                    m.meta.owner = Some(next_id);
-                    m.meta.next_held = sched::sched_held_head(s, next_id);
+                    // SAFETY: Protected by `CritSec`.
+                    unsafe {
+                        (*m).owner = Some(next_id);
+                        (*m).next_held = sched::sched_held_head(s, next_id);
+                    }
                     sched::sched_set_held_head(s, next_id, Some(self_ref));
                     sched::sched_set_waiting_mutex(s, next_id, None);
 
@@ -832,7 +885,8 @@ impl<T: Send> Mutex<T> {
                         WakeResult::WokenNoSwitch
                     }
                 } else {
-                    m.meta.owner = None;
+                    // SAFETY: Protected by `CritSec`.
+                    unsafe { (*m).owner = None };
                     if sched::sched_recalc_chain(s, old_owner) {
                         WakeResult::WokenPreempt
                     } else {

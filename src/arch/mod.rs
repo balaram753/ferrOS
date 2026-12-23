@@ -51,12 +51,14 @@ pub fn irq_save_disable() -> u32 {
         let primask: u32;
         // SAFETY: Reading PRIMASK and disabling interrupts via `cpsid i` is
         // always valid in privileged Thread/Handler mode on Cortex-M3.
+        // `nomem` is intentionally omitted so the compiler cannot move memory
+        // accesses across the critical section entry barrier.
         unsafe {
             core::arch::asm!(
                 "mrs {0}, primask",
                 "cpsid i",
                 out(reg) primask,
-                options(nomem, nostack),
+                options(nostack),
             );
         }
         primask
@@ -73,9 +75,10 @@ pub fn irq_restore(prev_primask: u32) {
     #[cfg(target_arch = "arm")]
     if prev_primask & 1 == 0 {
         // SAFETY: Only re-enables interrupts if they were enabled before the
-        // matching `irq_save_disable()` call.
+        // matching `irq_save_disable()` call. `nomem` is intentionally omitted
+        // so the compiler cannot move memory accesses across the exit barrier.
         unsafe {
-            core::arch::asm!("cpsie i", options(nomem, nostack));
+            core::arch::asm!("cpsie i", options(nostack));
         }
     }
     #[cfg(not(target_arch = "arm"))]
@@ -188,12 +191,11 @@ pub fn init_task_stack(
 }
 
 /// Launch the first task via `SVC`.
-pub fn start_first_task(first_psp: u32) -> ! {
+pub fn start_first_task() -> ! {
     #[cfg(target_arch = "arm")]
-    cortex_m::context::start_first_task(first_psp);
+    cortex_m::context::start_first_task();
     #[cfg(not(target_arch = "arm"))]
     {
-        let _ = first_psp;
         loop {}
     }
 }

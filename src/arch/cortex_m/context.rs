@@ -29,9 +29,6 @@ pub const PRIO_SYSTICK: u8 = 0xC0;
 /// Exception priority for PendSV (0xE0, lowest).
 pub const PRIO_PENDSV: u8 = 0xE0;
 
-/// Initial PSP passed to `SVC_Handler` to launch the first task.
-static FIRST_TASK_PSP: SyncCell<u32> = SyncCell::new(0);
-
 /// Configure SVCall (`0x40`), SysTick (`0xC0`), and PendSV (`0xE0`) priorities.
 pub fn set_exception_priorities() {
     // SAFETY: `SCB_SHPR2` and `SCB_SHPR3` are standard Cortex-M3 system handler
@@ -144,15 +141,10 @@ pub fn init_task_stack(
     sp as u32
 }
 
-/// Start the first task by storing its PSP, clearing PRIMASK, and issuing `svc #0`.
-pub fn start_first_task(first_psp: u32) -> ! {
-    crit::with_crit(|cs| {
-        // SAFETY: Single-threaded kernel init before scheduler starts.
-        unsafe {
-            *FIRST_TASK_PSP.get_mut(cs) = first_psp;
-        }
-    });
-
+/// Start the first task by clearing PRIMASK and issuing `svc #0`.
+/// `SVCall_Handler` selects the highest-priority ready task after any pending
+/// interrupts fire on `cpsie i`.
+pub fn start_first_task() -> ! {
     // SAFETY: `PRIMASK` must be clear before `svc #0` so SVCall does not
     // escalate to HardFault. `SVC_Handler` never returns here.
     unsafe {
@@ -165,10 +157,7 @@ pub fn start_first_task(first_psp: u32) -> ! {
 }
 
 extern "C" fn get_first_task_psp() -> u32 {
-    crit::with_crit(|cs| {
-        // SAFETY: Read-only after `start_first_task` wrote it.
-        unsafe { *FIRST_TASK_PSP.get_mut(cs) }
-    })
+    crate::kernel::sched::pick_first_task_from_svc()
 }
 
 /// `SVCall` handler: resets `MSP` to `_stack_top`, loads the first task's
