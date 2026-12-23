@@ -11,6 +11,20 @@ use crate::kernel::task::{STACK_CANARY, STACK_WATERMARK, StaticStack, TaskStack}
 use crate::kernel::time::{self, DelayList, MAX_DELAY_TICKS};
 use crate::kernel::wait::WaitQueue;
 
+/// What a blocked/suspended task is waiting on (used by the deadlock report).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum WaitObject {
+    None,
+    Sleep,
+    TimerService,
+    Semaphore,
+    QueueSend,
+    QueueRecv,
+    EventFlags,
+    Mutex,
+    Suspended,
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TaskState {
     Dormant,
@@ -70,6 +84,11 @@ struct Tcb {
     stack_top: usize,
     canary_addr: usize,
     switch_count: u32,
+    /// Total 64-bit CPU cycles accrued by this task since the last stats reset.
+    /// Note: interrupt handler time is charged to the interrupted task.
+    run_cycles: u64,
+    wait_obj: WaitObject,
+    waiting_for_irq: bool,
 }
 
 impl Tcb {
@@ -92,6 +111,9 @@ impl Tcb {
             stack_top: 0,
             canary_addr: 0,
             switch_count: 0,
+            run_cycles: 0,
+            wait_obj: WaitObject::None,
+            waiting_for_irq: false,
         }
     }
 }
@@ -107,6 +129,9 @@ pub(crate) struct Scheduler {
     yield_or_slice_expired: bool,
     total_switches: u32,
     exited_count: u32,
+    last_switch_cycles: u64,
+    stats_reset_cycles: u64,
+    deadlock_reported: bool,
 }
 
 impl Scheduler {
@@ -122,18 +147,57 @@ impl Scheduler {
             yield_or_slice_expired: false,
             total_switches: 0,
             exited_count: 0,
+            last_switch_cycles: 0,
+            stats_reset_cycles: 0,
+            deadlock_reported: false,
         }
     }
 }
 
 static SCHED: SyncCell<Scheduler> = SyncCell::new(Scheduler::new());
 static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
-static IDLE_STACK: StaticStack<512> = StaticStack::new();
+static IDLE_STACK: StaticStack<1024> = StaticStack::new();
 static IDLE_ITERATIONS: AtomicU32 = AtomicU32::new(0);
 
 /// Return true once `SVC` has launched the first task.
 pub fn is_started() -> bool {
     SCHEDULER_STARTED.load(Ordering::Acquire)
+}
+
+/// Read monotonic 64-bit cycle timestamp from `tick_count` + `SYST_CVR`,
+/// accounting for a pending SysTick wrap (`SCB.ICSR.PENDSTSET`) when
+/// interrupts are masked.
+#[inline]
+fn now_cycles_in_crit(s: &Scheduler) -> u64 {
+    if !arch::systick_enabled() {
+        let period = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) as u64;
+        return (s.tick_count as u64) * period;
+    }
+    let rvr = arch::systick_rvr();
+    let period = (rvr as u64) + 1;
+    let ticks = s.tick_count as u64;
+    let cvr1 = arch::systick_cvr();
+    let mut pending = arch::systick_pending();
+    let cvr2 = arch::systick_cvr();
+    let cvr = if cvr2 > cvr1 {
+        // SysTick wrapped between `cvr1` and `cvr2`; re-sample `PENDSTSET`.
+        pending = arch::systick_pending();
+        cvr2
+    } else {
+        cvr1
+    };
+    let elapsed_in_tick = rvr.saturating_sub(cvr) as u64;
+    let wrap_add = if pending { 1 } else { 0 };
+    (ticks + wrap_add) * period + elapsed_in_tick
+}
+
+/// Read the current 64-bit monotonic cycle timestamp (tick + SysTick CVR).
+pub fn now_cycles() -> u64 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        now_cycles_in_crit(s)
+    })
 }
 
 /// Called inside `SVCall_Handler` to mark the scheduler started and select the
@@ -148,6 +212,9 @@ pub(crate) fn pick_first_task_from_svc() -> u32 {
         s.current = first;
         s.tasks[first].state = TaskState::Running;
         s.tasks[first].switch_count = 1;
+        let now = now_cycles_in_crit(s);
+        s.last_switch_cycles = now;
+        s.stats_reset_cycles = now;
         arch::set_task_stack_guard(s.tasks[first].stack_base);
         SCHEDULER_STARTED.store(true, Ordering::Release);
         s.tasks[first].sp
@@ -165,6 +232,7 @@ extern "C" fn idle_task(_arg: usize) -> ! {
         sleep(1);
     }
     loop {
+        check_possible_deadlock();
         IDLE_ITERATIONS.fetch_add(1, Ordering::Relaxed);
         arch::wfi();
     }
@@ -248,6 +316,9 @@ fn create_task_internal<const N: usize>(
             stack_top: top,
             canary_addr,
             switch_count: 0,
+            run_cycles: 0,
+            wait_obj: WaitObject::None,
+            waiting_for_irq: false,
         };
         s.count += 1;
         if is_idle {
@@ -330,6 +401,11 @@ pub extern "C" fn task_exit_handler() -> ! {
     loop {
         arch::wfi();
     }
+}
+
+/// Exit the currently running task cleanly.
+pub fn exit() -> ! {
+    task_exit_handler()
 }
 
 /// Voluntarily yield the CPU to the next ready task of equal or higher priority.
@@ -596,6 +672,11 @@ pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
             arch::exit_qemu(false);
         }
 
+        let now = now_cycles_in_crit(s);
+        let delta = now.saturating_sub(s.last_switch_cycles);
+        s.tasks[cur].run_cycles += delta;
+        s.last_switch_cycles = now;
+
         if s.tasks[cur].state == TaskState::Running {
             s.tasks[cur].state = TaskState::Ready;
             let prio = s.tasks[cur].prio;
@@ -611,6 +692,9 @@ pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
 
         let hp = s.ready.highest_ready().expect("idle task must be ready");
         let next = s.ready.pop_front(hp).unwrap() as usize;
+        if !s.tasks[next].is_idle {
+            s.deadlock_reported = false;
+        }
         s.tasks[next].state = TaskState::Running;
         s.tasks[next].switch_count += 1;
         s.total_switches += 1;
@@ -657,6 +741,7 @@ fn wake_task_locked(s: &mut Scheduler, id: usize, reason: WakeReason) -> WakeRes
     }
     s.tasks[id].wake_reason = Some(reason);
     s.tasks[id].blocked = false;
+    s.tasks[id].wait_obj = WaitObject::None;
     s.delay.remove(id as u8);
     if let Some(wq) = s.tasks[id].waiting_on.take() {
         // SAFETY: Protected by `CritSec`; `wq` is valid while task is waiting on it.
@@ -1015,6 +1100,292 @@ pub fn exited_count() -> u32 {
         // SAFETY: Protected by `CritSec`.
         unsafe { SCHED.get_mut(cs).exited_count }
     })
+}
+
+/// Set whether task `id` is expected to wait for an external interrupt,
+/// suppressing false-positive deadlock reports while it blocks.
+pub fn set_waiting_for_irq(id: usize, waiting: bool) {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        assert!(id < s.count, "invalid task id");
+        s.tasks[id].waiting_for_irq = waiting;
+    });
+}
+
+/// Annotate what the currently running task is about to block on.
+pub(crate) fn set_wait_object_in_crit_cur(cs: &crit::CritSec, obj: WaitObject) {
+    // SAFETY: Protected by `CritSec`.
+    let s = unsafe { SCHED.get_mut(cs) };
+    let cur = s.current;
+    s.tasks[cur].wait_obj = obj;
+}
+
+/// Per-task CPU and stack statistics snapshot.
+#[derive(Copy, Clone)]
+pub struct TaskStat {
+    pub id: usize,
+    pub state: TaskState,
+    pub base_prio: u8,
+    pub prio: u8,
+    pub cpu_pct: u32,
+    pub run_cycles: u64,
+    pub switch_count: u32,
+    pub stack_used: usize,
+    pub stack_total: usize,
+}
+
+impl TaskStat {
+    pub const fn empty() -> Self {
+        Self {
+            id: 0,
+            state: TaskState::Dormant,
+            base_prio: 0,
+            prio: 0,
+            cpu_pct: 0,
+            run_cycles: 0,
+            switch_count: 0,
+            stack_used: 0,
+            stack_total: 0,
+        }
+    }
+}
+
+/// Reset per-task CPU run-time counters so percentages reflect the window
+/// starting now.
+pub fn reset_cpu_stats() {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let now = now_cycles_in_crit(s);
+        for i in 0..s.count {
+            s.tasks[i].run_cycles = 0;
+        }
+        s.last_switch_cycles = now;
+        s.stats_reset_cycles = now;
+    });
+}
+
+/// Take a consistent CPU + stack stats snapshot in a short critical section
+/// and compute stack watermarks and integer CPU% (summing to 100%) outside it.
+pub fn stats_snapshot(out: &mut [TaskStat; config::MAX_TASKS]) -> usize {
+    let mut stack_ranges = [(0usize, 0usize); config::MAX_TASKS];
+    let (count, total_cycles) = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        let now = now_cycles_in_crit(s);
+        if is_started() {
+            let cur = s.current;
+            s.tasks[cur].run_cycles += now.saturating_sub(s.last_switch_cycles);
+            s.last_switch_cycles = now;
+        }
+        let total = now.saturating_sub(s.stats_reset_cycles).max(1);
+        let n = s.count;
+        for i in 0..n {
+            let t = &s.tasks[i];
+            out[i] = TaskStat {
+                id: i,
+                state: t.state,
+                base_prio: t.base_prio,
+                prio: t.prio,
+                cpu_pct: 0,
+                run_cycles: t.run_cycles,
+                switch_count: t.switch_count,
+                stack_used: 0,
+                stack_total: t.stack_top.saturating_sub(t.canary_addr + 4),
+            };
+            stack_ranges[i] = (t.canary_addr, t.stack_top);
+        }
+        (n, total)
+    });
+
+    // Compute stack high-water marks and largest-remainder integer % outside CritSec.
+    let mut sum_pct = 0u32;
+    let mut rems = [0u64; config::MAX_TASKS];
+    let mut sum_cycles = 0u64;
+    for i in 0..count {
+        sum_cycles += out[i].run_cycles;
+    }
+    let denom = sum_cycles.max(total_cycles).max(1);
+
+    for i in 0..count {
+        let (canary_addr, stack_top) = stack_ranges[i];
+        // SAFETY: `canary_addr + 4 .. stack_top` is valid SRAM inside the task's stack.
+        let mut p = (canary_addr + 4) as *const u32;
+        let end = stack_top as *const u32;
+        let mut unused = 0usize;
+        unsafe {
+            while p < end && p.read_volatile() == STACK_WATERMARK {
+                unused += 4;
+                p = p.add(1);
+            }
+        }
+        let total = out[i].stack_total;
+        out[i].stack_used = total.saturating_sub(unused);
+
+        let num = out[i].run_cycles * 100;
+        let q = (num / denom) as u32;
+        out[i].cpu_pct = q;
+        rems[i] = num % denom;
+        sum_pct += q;
+    }
+
+    // Distribute remaining percentage points by largest remainder so total == 100%.
+    while sum_pct < 100 && count > 0 {
+        let mut best_idx = 0;
+        for i in 1..count {
+            if rems[i] > rems[best_idx] {
+                best_idx = i;
+            }
+        }
+        out[best_idx].cpu_pct += 1;
+        rems[best_idx] = 0;
+        sum_pct += 1;
+    }
+
+    count
+}
+
+/// Print the CPU & stack usage report (snapshot taken inside CritSec, printed outside).
+pub fn print_cpu_stats() {
+    let mut stats = [TaskStat::empty(); config::MAX_TASKS];
+    let n = stats_snapshot(&mut stats);
+    crate::println!("=== CPU & STACK STATS (interrupt time charged to interrupted task) ===");
+    crate::println!("ID  STATE       BASE  EFF   CPU%  SWITCHES   STACK");
+    for s in &stats[..n] {
+        let st = match s.state {
+            TaskState::Dormant => "Dormant   ",
+            TaskState::Ready => "Ready     ",
+            TaskState::Running => "Running   ",
+            TaskState::Blocked => "Blocked   ",
+            TaskState::Suspended => "Suspended ",
+            TaskState::Terminated => "Terminated",
+        };
+        crate::println!(
+            "{:<3} {}  {:>3}   {:>3}   {:>3}%  {:>8}   {}/{}B",
+            s.id,
+            st,
+            s.base_prio,
+            s.prio,
+            s.cpu_pct,
+            s.switch_count,
+            s.stack_used,
+            s.stack_total
+        );
+    }
+}
+
+#[derive(Copy, Clone)]
+struct DeadlockEntry {
+    id: usize,
+    state: TaskState,
+    wait_obj: WaitObject,
+    mutex_owner: Option<usize>,
+}
+
+/// Called from `idle_task` before `wfi`. Prints a possible-deadlock report
+/// (at most once until another task runs) when only idle is ready, no task has
+/// a deadline, no timer is active, and at least one non-idle task is blocked
+/// without `waiting_for_irq`.
+fn check_possible_deadlock() {
+    if crate::kernel::timer::has_active_timers() {
+        return;
+    }
+
+    let mut entries = [DeadlockEntry {
+        id: 0,
+        state: TaskState::Dormant,
+        wait_obj: WaitObject::None,
+        mutex_owner: None,
+    }; config::MAX_TASKS];
+
+    let (triggered, entry_count) = crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let s = unsafe { SCHED.get_mut(cs) };
+        if s.deadlock_reported {
+            return (false, 0);
+        }
+        let idle_prio = (config::MAX_PRIORITIES - 1) as u8;
+        if s.ready.highest_ready().is_some_and(|hp| hp < idle_prio) {
+            return (false, 0);
+        }
+        if !s.delay.is_empty() {
+            return (false, 0);
+        }
+
+        let mut has_non_irq_waiter = false;
+        let mut n = 0usize;
+        for i in 0..s.count {
+            let t = &s.tasks[i];
+            if t.is_idle || t.state == TaskState::Terminated || t.state == TaskState::Dormant {
+                continue;
+            }
+            if t.wait_obj == WaitObject::TimerService {
+                continue;
+            }
+            if t.state == TaskState::Blocked || t.state == TaskState::Suspended {
+                if t.waiting_for_irq {
+                    continue;
+                }
+                has_non_irq_waiter = true;
+                let owner = if let Some(wm) = t.waiting_mutex {
+                    // SAFETY: Protected by `CritSec`.
+                    unsafe { crate::kernel::sync::mutex_owner(wm) }
+                } else {
+                    None
+                };
+                let obj = if t.state == TaskState::Suspended && !t.blocked {
+                    WaitObject::Suspended
+                } else {
+                    t.wait_obj
+                };
+                entries[n] = DeadlockEntry {
+                    id: i,
+                    state: t.state,
+                    wait_obj: obj,
+                    mutex_owner: owner,
+                };
+                n += 1;
+            }
+        }
+
+        if !has_non_irq_waiter {
+            return (false, 0);
+        }
+        s.deadlock_reported = true;
+        (true, n)
+    });
+
+    if triggered {
+        crate::println!("[POSSIBLE DEADLOCK] only idle runnable, no deadlines, no active timers:");
+        for e in &entries[..entry_count] {
+            let obj_str = match e.wait_obj {
+                WaitObject::None => "unknown",
+                WaitObject::Sleep => "sleep",
+                WaitObject::TimerService => "timer service",
+                WaitObject::Semaphore => "semaphore",
+                WaitObject::QueueSend => "queue send",
+                WaitObject::QueueRecv => "queue recv",
+                WaitObject::EventFlags => "event flags",
+                WaitObject::Mutex => "mutex",
+                WaitObject::Suspended => "suspended",
+            };
+            if let Some(owner) = e.mutex_owner {
+                crate::println!(
+                    "  task {}: {:?} on {} (owner: task {})",
+                    e.id,
+                    e.state,
+                    obj_str,
+                    owner
+                );
+            } else {
+                crate::println!("  task {}: {:?} on {}", e.id, e.state, obj_str);
+            }
+        }
+        if config::DEADLOCK_PANIC {
+            panic!("possible deadlock detected");
+        }
+    }
 }
 
 /// Check if task `id`'s stack canary (`0xDEAD_BEEF`) is intact.

@@ -104,6 +104,7 @@ impl Semaphore {
                 // SAFETY: Protected by `CritSec`; `as_ptr()` avoids creating `&mut` over `s`.
                 let wq_ptr = unsafe { &raw mut (*self.inner.as_ptr()).waiters };
                 let cur = sched::prepare_block_in_crit(cs, Some(wq_ptr), deadline);
+                sched::set_wait_object_in_crit_cur(cs, sched::WaitObject::Semaphore);
                 Step::Block(cur)
             });
 
@@ -296,6 +297,7 @@ impl<T: Send, const N: usize> Queue<T, N> {
                     // SAFETY: Protected by `CritSec`; `as_ptr()` avoids creating `&mut` over `q`.
                     let wq_ptr = unsafe { &raw mut (*self.inner.as_ptr()).send_waiters };
                     let cur = sched::prepare_block_in_crit(cs, Some(wq_ptr), deadline);
+                    sched::set_wait_object_in_crit_cur(cs, sched::WaitObject::QueueSend);
                     Step::Block(item, cur)
                 }
             });
@@ -379,6 +381,7 @@ impl<T: Send, const N: usize> Queue<T, N> {
                     // SAFETY: Protected by `CritSec`; `as_ptr()` avoids creating `&mut` over `q`.
                     let wq_ptr = unsafe { &raw mut (*self.inner.as_ptr()).recv_waiters };
                     let cur = sched::prepare_block_in_crit(cs, Some(wq_ptr), deadline);
+                    sched::set_wait_object_in_crit_cur(cs, sched::WaitObject::QueueRecv);
                     Step::Block(cur)
                 }
             });
@@ -528,6 +531,7 @@ impl EventFlags {
                     // SAFETY: Protected by `CritSec`; `as_ptr()` avoids creating `&mut` over `e`.
                     let wq_ptr = unsafe { &raw mut (*self.inner.as_ptr()).waiters };
                     let cur = sched::prepare_block_in_crit(cs, Some(wq_ptr), deadline);
+                    sched::set_wait_object_in_crit_cur(cs, sched::WaitObject::EventFlags);
                     e.wait_mask[cur] = mask;
                     e.wait_mode[cur] = mode;
                     e.wait_clear[cur] = clear;
@@ -817,6 +821,7 @@ impl<T: Send> Mutex<T> {
                 &raw mut (*m).waiters
             };
             let cur_id = sched::prepare_block_in_crit(cs, Some(wq_ptr), deadline);
+            sched::set_wait_object_in_crit_cur(cs, sched::WaitObject::Mutex);
             sched::with_sched_in_crit(cs, |s| {
                 sched::sched_set_waiting_mutex(s, cur_id, Some(self_ref));
                 let _ = sched::sched_recalc_chain(s, owner);

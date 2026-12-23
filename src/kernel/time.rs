@@ -38,6 +38,11 @@ impl<const CAP: usize> DelayList<CAP> {
         }
     }
 
+    /// Return true if no tasks are currently waiting on a deadline.
+    pub fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
     /// Insert `id` with `wake_tick` in sorted order.
     pub fn insert(&mut self, id: u8, wake: u32) {
         let idx = id as usize;

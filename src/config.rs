@@ -30,3 +30,7 @@ pub const TIMER_TASK_STACK_SIZE: usize = 1024;
 
 /// Size of the MPU no-access stack guard region in bytes (must be a power of 2 >= 32).
 pub const MPU_GUARD_SIZE: usize = 32;
+
+/// When `true`, a possible deadlock detected by the idle task panics instead of
+/// only printing a warning report.
+pub const DEADLOCK_PANIC: bool = cfg!(feature = "deadlock-panic");

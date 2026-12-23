@@ -172,6 +172,45 @@ pub fn systick_cvr() -> u32 {
     }
 }
 
+/// Read SysTick Reload Value Register (`SYST_RVR`).
+#[inline]
+pub fn systick_rvr() -> u32 {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::systick_rvr()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        0
+    }
+}
+
+/// Return true if SysTick is enabled.
+#[inline]
+pub fn systick_enabled() -> bool {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::systick_enabled()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        false
+    }
+}
+
+/// Return true if the SysTick interrupt is pending (`PENDSTSET`).
+#[inline]
+pub fn systick_pending() -> bool {
+    #[cfg(target_arch = "arm")]
+    {
+        cortex_m::context::systick_pending()
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        false
+    }
+}
+
 /// Stop the hardware tick timer.
 pub fn stop_systick() {
     #[cfg(target_arch = "arm")]

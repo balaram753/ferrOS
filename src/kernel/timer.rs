@@ -287,6 +287,17 @@ pub fn is_task_sleeping() -> bool {
 }
 
 /// Create a new timer in the static pool (initially stopped).
+/// Return true if any software timer is currently active (or has a pending callback).
+pub fn has_active_timers() -> bool {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        let tm = unsafe { TIMERS.get_mut(cs) };
+        tm.initialized
+            && (tm.list.peek_expiry().is_some()
+                || tm.slots.iter().any(|s| s.allocated && (s.active || s.pending_run)))
+    })
+}
+
 pub fn create(
     period_ticks: u32,
     mode: TimerMode,
@@ -500,6 +511,7 @@ extern "C" fn timer_task_entry(_arg: usize) -> ! {
                 let next_exp = tm.list.peek_expiry();
                 tm.task_sleeping = true;
                 let cur = sched::prepare_block_in_crit(cs, None, next_exp);
+                sched::set_wait_object_in_crit_cur(cs, sched::WaitObject::TimerService);
                 Step::Sleep(cur)
             }
         });

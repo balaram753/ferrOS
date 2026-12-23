@@ -93,6 +93,27 @@ pub fn systick_cvr() -> u32 {
     unsafe { SYST_CVR.read_volatile() & 0x00FF_FFFF }
 }
 
+/// Read SysTick Reload Value Register (`SYST_RVR`, 24-bit).
+#[inline]
+pub fn systick_rvr() -> u32 {
+    // SAFETY: Reading `SYST_RVR` has no side effects.
+    unsafe { SYST_RVR.read_volatile() & 0x00FF_FFFF }
+}
+
+/// Return true if SysTick is currently enabled (`SYST_CSR.ENABLE == 1`).
+#[inline]
+pub fn systick_enabled() -> bool {
+    // SAFETY: Reading `SYST_CSR` has no side effects.
+    unsafe { (SYST_CSR.read_volatile() & 1) != 0 }
+}
+
+/// Return true if the SysTick interrupt is pending in `SCB.ICSR.PENDSTSET` (bit 26).
+#[inline]
+pub fn systick_pending() -> bool {
+    // SAFETY: Reading `SCB_ICSR` has no side effects and does not clear flags.
+    unsafe { (SCB_ICSR.read_volatile() & (1 << 26)) != 0 }
+}
+
 /// Stop SysTick (useful once a test finishes).
 pub fn stop_systick() {
     // SAFETY: Disabling SysTick via `SYST_CSR` is always valid in privileged mode.

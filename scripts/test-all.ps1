@@ -244,6 +244,28 @@ foreach ($profile in @("dev", "release")) {
     Invoke-FerrosCase -Name "$profile/stage7-mpu-msp-isr" -CargoArgs ($profArgs + @("--features", "test-mpu-msp-isr")) -ExpectedExit 1 -RequiredPatterns @(
         "STACK OVERFLOW: MSP"
     )
+
+    Invoke-FerrosCase -Name "$profile/stage8" -CargoArgs ($profArgs + @("--features", "test-stage8")) -ExpectedExit 0 -RequiredPatterns @(
+        "=== CPU & STACK STATS",
+        "Test 1 (50/30/20 load:",
+        "sum=100%): PASS",
+        "Test 2 (monotonic across SysTick wrap,",
+        "Test 3 (mostly sleeping idle=",
+        "[POSSIBLE DEADLOCK]",
+        "Blocked on semaphore",
+        "Test 4 (two tasks on semaphores reported): PASS",
+        "Blocked on mutex (owner: task",
+        "Test 5 (mutex chain owner=task",
+        "Test 6 (no false deadlock on sleep/timer/irq_waiter): PASS",
+        "Test 7 (second deadlock report after IRQ wake + reblock",
+        "Stage 8 (CPU stats & deadlock report): PASS"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage8-deadlock-panic" -CargoArgs ($profArgs + @("--features", "test-stage8,deadlock-panic")) -ExpectedExit 1 -RequiredPatterns @(
+        "[POSSIBLE DEADLOCK]",
+        "[KERNEL PANIC]",
+        "possible deadlock detected"
+    )
 }
 
 Write-Host "ALL TESTS PASSED"
