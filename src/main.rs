@@ -1276,6 +1276,26 @@ mod stage5a_tests {
         }
     }
 
+    static SEM_LOST: Semaphore = Semaphore::new(0, 1);
+    static Q_LOST: Queue<u32, 2> = Queue::new();
+    static EV_LOST: EventFlags = EventFlags::new();
+    static LOST_MODE: AtomicU32 = AtomicU32::new(0);
+
+    fn timer0_lost_wakeup_isr() {
+        match LOST_MODE.load(Ordering::Acquire) {
+            1 => {
+                let _ = SEM_LOST.give_from_isr();
+            }
+            2 => {
+                let _ = Q_LOST.send_from_isr(0x55);
+            }
+            3 => {
+                EV_LOST.set_from_isr(0x01);
+            }
+            _ => {}
+        }
+    }
+
     extern "C" fn supervisor_task(_arg: usize) -> ! {
         let (a, b, c, d, e) = get_ids();
         let reload = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) - 1;
@@ -1312,6 +1332,50 @@ mod stage5a_tests {
             "Clock measurement: 6,250,000 instrs = {} ticks (reload={})",
             clk_ticks, reload
         );
+
+        // Test 12 (Lost-wakeup sweep): sweep hardware Timer0A one-shot across
+        // take_timeout / recv_timeout / wait_timeout; fail if any times out
+        // while the token/item/flag is available.
+        arch::init_timer0(timer0_lost_wakeup_isr);
+        let mut sweep_fail = false;
+        // 1. Semaphore
+        LOST_MODE.store(1, Ordering::Release);
+        for d in 1..=250u32 {
+            let _ = SEM_LOST.try_take();
+            arch::arm_timer0_oneshot(d * 8);
+            if SEM_LOST.take_timeout(3).is_err() && SEM_LOST.try_take().is_ok() {
+                println!("FAIL [lost-wakeup]: Semaphore timed out at d={} while token available!", d);
+                sweep_fail = true;
+                break;
+            }
+        }
+        // 2. Queue
+        LOST_MODE.store(2, Ordering::Release);
+        for d in 1..=250u32 {
+            while Q_LOST.try_recv().is_ok() {}
+            arch::arm_timer0_oneshot(d * 8);
+            if Q_LOST.recv_timeout(3).is_err() && Q_LOST.try_recv().is_ok() {
+                println!("FAIL [lost-wakeup]: Queue timed out at d={} while item available!", d);
+                sweep_fail = true;
+                break;
+            }
+        }
+        // 3. EventFlags
+        LOST_MODE.store(3, Ordering::Release);
+        for d in 1..=250u32 {
+            let _ = EV_LOST.try_wait(0x01, WaitMode::Any, true);
+            arch::arm_timer0_oneshot(d * 8);
+            if EV_LOST.wait_timeout(0x01, WaitMode::Any, true, 3).is_err()
+                && EV_LOST.try_wait(0x01, WaitMode::Any, true).is_ok()
+            {
+                println!("FAIL [lost-wakeup]: EventFlags timed out at d={} while flag available!", d);
+                sweep_fail = true;
+                break;
+            }
+        }
+        LOST_MODE.store(0, Ordering::Release);
+        assert!(!sweep_fail, "lost-wakeup detected in Timer0 sweep!");
+        println!("Test 12 (Timer0 lost-wakeup sweep for Sem/Queue/Event): PASS");
 
         // Test 2: Waiters wake in priority order, FIFO between equals
         TEST_MODE.store(2, Ordering::Release);

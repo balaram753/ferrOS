@@ -78,32 +78,34 @@ impl Semaphore {
 
     fn take_internal(&self, deadline: Option<u32>) -> Result<(), SyncError> {
         loop {
-            let wq_ptr = crit::with_crit(|cs| {
+            enum Step {
+                Got,
+                TimedOut,
+                Block(usize),
+            }
+            let step = crit::with_crit(|cs| {
                 // SAFETY: Protected by `CritSec`.
                 let s = unsafe { self.inner.get_mut(cs) };
                 if s.count > 0 {
                     s.count -= 1;
-                    return Ok(());
+                    return Step::Got;
                 }
-                Err(&raw mut s.waiters)
+                if let Some(dl) = deadline {
+                    if time::tick_le(dl, sched::tick_count_in_crit(cs)) {
+                        return Step::TimedOut;
+                    }
+                }
+                let cur = sched::prepare_block_in_crit(cs, Some(&raw mut s.waiters), deadline);
+                Step::Block(cur)
             });
 
-            let wq = match wq_ptr {
-                Ok(()) => return Ok(()),
-                Err(p) => p,
-            };
-
-            if let Some(dl) = deadline {
-                if time::tick_le(dl, sched::tick_count()) {
-                    return Err(SyncError::Timeout);
-                }
-            }
-
-            // Direct handoff: when `give()` wakes us with `Signaled`, the
-            // token was passed straight to us without incrementing `count`.
-            match sched::block_on_wait_queue(Some(wq), deadline) {
-                WakeReason::Signaled => return Ok(()),
-                WakeReason::Timeout => return Err(SyncError::Timeout),
+            match step {
+                Step::Got => return Ok(()),
+                Step::TimedOut => return Err(SyncError::Timeout),
+                Step::Block(cur) => match sched::finish_block(cur) {
+                    WakeReason::Signaled => return Ok(()),
+                    WakeReason::Timeout => return Err(SyncError::Timeout),
+                },
             }
         }
     }
@@ -256,7 +258,12 @@ impl<T: Send, const N: usize> Queue<T, N> {
 
     fn send_internal(&self, mut item: T, deadline: Option<u32>) -> Result<(), (T, SyncError)> {
         loop {
-            let res = crit::with_crit(|cs| {
+            enum Step<T> {
+                Sent(WakeResult),
+                TimedOut(T),
+                Block(T, usize),
+            }
+            let step = crit::with_crit(|cs| {
                 // SAFETY: Protected by `CritSec`.
                 let q = unsafe { self.inner.get_mut(cs) };
                 if q.len < N {
@@ -271,25 +278,25 @@ impl<T: Send, const N: usize> Queue<T, N> {
                     } else {
                         WakeResult::WokenNoSwitch
                     };
-                    Ok(res)
+                    Step::Sent(res)
+                } else if let Some(dl) = deadline.filter(|&d| time::tick_le(d, sched::tick_count_in_crit(cs))) {
+                    let _ = dl;
+                    Step::TimedOut(item)
                 } else {
-                    Err((item, &raw mut q.send_waiters))
+                    let cur = sched::prepare_block_in_crit(cs, Some(&raw mut q.send_waiters), deadline);
+                    Step::Block(item, cur)
                 }
             });
 
-            match res {
-                Ok(preempt) => {
+            match step {
+                Step::Sent(preempt) => {
                     sched::maybe_preempt(preempt);
                     return Ok(());
                 }
-                Err((returned, wq)) => {
+                Step::TimedOut(returned) => return Err((returned, SyncError::Timeout)),
+                Step::Block(returned, cur) => {
                     item = returned;
-                    if let Some(dl) = deadline {
-                        if time::tick_le(dl, sched::tick_count()) {
-                            return Err((item, SyncError::Timeout));
-                        }
-                    }
-                    match sched::block_on_wait_queue(Some(wq), deadline) {
+                    match sched::finish_block(cur) {
                         WakeReason::Signaled => continue,
                         WakeReason::Timeout => return Err((item, SyncError::Timeout)),
                     }
@@ -329,7 +336,12 @@ impl<T: Send, const N: usize> Queue<T, N> {
 
     fn recv_internal(&self, deadline: Option<u32>) -> Result<T, SyncError> {
         loop {
-            let res = crit::with_crit(|cs| {
+            enum Step<T> {
+                Got(T, WakeResult),
+                TimedOut,
+                Block(usize),
+            }
+            let step = crit::with_crit(|cs| {
                 // SAFETY: Protected by `CritSec`.
                 let q = unsafe { self.inner.get_mut(cs) };
                 if q.len > 0 {
@@ -345,28 +357,26 @@ impl<T: Send, const N: usize> Queue<T, N> {
                     } else {
                         WakeResult::WokenNoSwitch
                     };
-                    Ok((item, res))
+                    Step::Got(item, res)
+                } else if let Some(dl) = deadline.filter(|&d| time::tick_le(d, sched::tick_count_in_crit(cs))) {
+                    let _ = dl;
+                    Step::TimedOut
                 } else {
-                    Err(&raw mut q.recv_waiters)
+                    let cur = sched::prepare_block_in_crit(cs, Some(&raw mut q.recv_waiters), deadline);
+                    Step::Block(cur)
                 }
             });
 
-            match res {
-                Ok((item, preempt)) => {
+            match step {
+                Step::Got(item, preempt) => {
                     sched::maybe_preempt(preempt);
                     return Ok(item);
                 }
-                Err(wq) => {
-                    if let Some(dl) = deadline {
-                        if time::tick_le(dl, sched::tick_count()) {
-                            return Err(SyncError::Timeout);
-                        }
-                    }
-                    match sched::block_on_wait_queue(Some(wq), deadline) {
-                        WakeReason::Signaled => continue,
-                        WakeReason::Timeout => return Err(SyncError::Timeout),
-                    }
-                }
+                Step::TimedOut => return Err(SyncError::Timeout),
+                Step::Block(cur) => match sched::finish_block(cur) {
+                    WakeReason::Signaled => continue,
+                    WakeReason::Timeout => return Err(SyncError::Timeout),
+                },
             }
         }
     }
@@ -479,8 +489,12 @@ impl EventFlags {
     ) -> Result<u32, SyncError> {
         assert!(mask != 0, "event mask must be non-zero");
         loop {
-            let cur = sched::current_task();
-            let res = crit::with_crit(|cs| {
+            enum Step {
+                Matched(u32),
+                TimedOut,
+                Block(usize),
+            }
+            let step = crit::with_crit(|cs| {
                 // SAFETY: Protected by `CritSec`.
                 let e = unsafe { self.inner.get_mut(cs) };
                 if Self::matches(e.flags, mask, mode) {
@@ -488,34 +502,32 @@ impl EventFlags {
                     if clear {
                         e.flags &= !mask;
                     }
-                    Ok(snap)
+                    Step::Matched(snap)
+                } else if let Some(dl) = deadline.filter(|&d| time::tick_le(d, sched::tick_count_in_crit(cs))) {
+                    let _ = dl;
+                    Step::TimedOut
                 } else {
+                    let cur = sched::prepare_block_in_crit(cs, Some(&raw mut e.waiters), deadline);
                     e.wait_mask[cur] = mask;
                     e.wait_mode[cur] = mode;
                     e.wait_clear[cur] = clear;
-                    Err(&raw mut e.waiters)
+                    Step::Block(cur)
                 }
             });
 
-            match res {
-                Ok(snap) => return Ok(snap),
-                Err(wq) => {
-                    if let Some(dl) = deadline {
-                        if time::tick_le(dl, sched::tick_count()) {
-                            return Err(SyncError::Timeout);
-                        }
+            match step {
+                Step::Matched(snap) => return Ok(snap),
+                Step::TimedOut => return Err(SyncError::Timeout),
+                Step::Block(cur) => match sched::finish_block(cur) {
+                    WakeReason::Signaled => {
+                        let snap = crit::with_crit(|cs| {
+                            // SAFETY: Protected by `CritSec`.
+                            unsafe { self.inner.get_mut(cs).matched_snapshot[cur] }
+                        });
+                        return Ok(snap);
                     }
-                    match sched::block_on_wait_queue(Some(wq), deadline) {
-                        WakeReason::Signaled => {
-                            let snap = crit::with_crit(|cs| {
-                                // SAFETY: Protected by `CritSec`.
-                                unsafe { self.inner.get_mut(cs).matched_snapshot[cur] }
-                            });
-                            return Ok(snap);
-                        }
-                        WakeReason::Timeout => return Err(SyncError::Timeout),
-                    }
-                }
+                    WakeReason::Timeout => return Err(SyncError::Timeout),
+                },
             }
         }
     }

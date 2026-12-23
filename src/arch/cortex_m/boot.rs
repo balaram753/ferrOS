@@ -42,10 +42,13 @@ pub static EXCEPTIONS: [Option<unsafe extern "C" fn()>; 14] = [
 pub static INTERRUPTS: [unsafe extern "C" fn(); 48] = {
     let mut table: [unsafe extern "C" fn(); 48] = [Default_Handler; 48];
     table[0] = IRQ0_Handler;
+    table[19] = TIMER0A_Handler;
     table
 };
 
 static IRQ0_CALLBACK: crate::kernel::crit::SyncCell<Option<fn()>> =
+    crate::kernel::crit::SyncCell::new(None);
+static TIMER0_CALLBACK: crate::kernel::crit::SyncCell<Option<fn()>> =
     crate::kernel::crit::SyncCell::new(None);
 
 /// Register a callback for NVIC IRQ 0, set its priority to `0x80`, and enable it.
@@ -81,6 +84,64 @@ pub unsafe extern "C" fn IRQ0_Handler() {
     let cb = crate::kernel::crit::with_crit(|cs| {
         // SAFETY: Protected by `CritSec`.
         unsafe { *IRQ0_CALLBACK.get_mut(cs) }
+    });
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+/// Initialize LM3S6965 `TIMER0A` (IRQ 19) for one-shot interrupts.
+pub fn init_timer0(cb: fn()) {
+    const SYSCTL_RCGC1: *mut u32 = 0x400F_E104 as *mut u32;
+    const NVIC_ISER0: *mut u32 = 0xE000_E100 as *mut u32;
+    const NVIC_IPR4: *mut u32 = 0xE000_E410 as *mut u32; // IRQs 16..19
+    crate::kernel::crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe {
+            *TIMER0_CALLBACK.get_mut(cs) = Some(cb);
+        }
+    });
+    // SAFETY: Standard LM3S6965 SYSCTL_RCGC1 and NVIC registers.
+    unsafe {
+        let rcgc1 = SYSCTL_RCGC1.read_volatile();
+        SYSCTL_RCGC1.write_volatile(rcgc1 | (1 << 16));
+        let ipr4 = NVIC_IPR4.read_volatile() & !(0xFF << 24);
+        NVIC_IPR4.write_volatile(ipr4 | (0x80 << 24)); // IRQ 19 prio 0x80
+        NVIC_ISER0.write_volatile(1 << 19);
+    }
+}
+
+/// Arm `TIMER0A` one-shot countdown for `cycles` ticks.
+pub fn arm_timer0_oneshot(cycles: u32) {
+    const TIMER0_BASE: usize = 0x4003_0000;
+    const GPTMCFG: *mut u32 = TIMER0_BASE as *mut u32;
+    const GPTMTAMR: *mut u32 = (TIMER0_BASE + 0x04) as *mut u32;
+    const GPTMCTL: *mut u32 = (TIMER0_BASE + 0x0C) as *mut u32;
+    const GPTMIMR: *mut u32 = (TIMER0_BASE + 0x18) as *mut u32;
+    const GPTMICR: *mut u32 = (TIMER0_BASE + 0x24) as *mut u32;
+    const GPTMTAILR: *mut u32 = (TIMER0_BASE + 0x28) as *mut u32;
+    // SAFETY: Standard LM3S6965 Timer0 MMIO registers.
+    unsafe {
+        GPTMCTL.write_volatile(0);
+        GPTMCFG.write_volatile(0x00); // 32-bit timer
+        GPTMTAMR.write_volatile(0x01); // One-shot mode
+        GPTMICR.write_volatile(0x01); // Clear timeout flag
+        GPTMTAILR.write_volatile(cycles.max(1));
+        GPTMIMR.write_volatile(0x01); // Enable timeout interrupt
+        GPTMCTL.write_volatile(0x01); // Enable Timer0A
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn TIMER0A_Handler() {
+    const GPTMICR: *mut u32 = (0x4003_0000 + 0x24) as *mut u32;
+    // SAFETY: Clear Timer0A timeout interrupt flag.
+    unsafe {
+        GPTMICR.write_volatile(0x01);
+    }
+    let cb = crate::kernel::crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { *TIMER0_CALLBACK.get_mut(cs) }
     });
     if let Some(f) = cb {
         f();

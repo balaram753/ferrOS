@@ -212,6 +212,22 @@ pub fn pend_irq0() {
     cortex_m::boot::pend_irq0();
 }
 
+/// Initialize hardware Timer0A (IRQ 19) with a callback.
+pub fn init_timer0(cb: fn()) {
+    #[cfg(target_arch = "arm")]
+    cortex_m::boot::init_timer0(cb);
+    #[cfg(not(target_arch = "arm"))]
+    let _ = cb;
+}
+
+/// Arm hardware Timer0A one-shot interrupt after `cycles`.
+pub fn arm_timer0_oneshot(cycles: u32) {
+    #[cfg(target_arch = "arm")]
+    cortex_m::boot::arm_timer0_oneshot(cycles);
+    #[cfg(not(target_arch = "arm"))]
+    let _ = cycles;
+}
+
 /// Register an optional SysTick hook.
 pub fn set_systick_hook(hook: Option<fn()>) {
     #[cfg(target_arch = "arm")]

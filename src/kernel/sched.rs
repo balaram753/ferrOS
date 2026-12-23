@@ -531,43 +531,41 @@ pub fn block_current(deadline: Option<u32>) -> WakeReason {
     block_on_wait_queue(None, deadline)
 }
 
-/// Block the currently running task on `wq` with an optional wake deadline.
-///
-/// # Safety invariant
-/// If `wq` is `Some(ptr)`, `ptr` must remain valid until the task wakes and
-/// leaves `wq`.
-pub(crate) fn block_on_wait_queue(
+/// Prepare to block the currently running task on `wq` inside an existing
+/// critical section, so checking a condition and joining `wq` are atomic.
+pub(crate) fn prepare_block_in_crit(
+    cs: &crit::CritSec,
     wq: Option<*mut WaitQueue<{ config::MAX_TASKS }>>,
     deadline: Option<u32>,
-) -> WakeReason {
+) -> usize {
     assert!(!arch::in_isr(), "cannot block/sleep inside an ISR");
     assert!(
-        !arch::is_primask_set(),
+        !cs.was_masked(),
         "cannot block/sleep inside a critical section"
     );
+    // SAFETY: Protected by `CritSec`.
+    let s = unsafe { SCHED.get_mut(cs) };
+    let cur = s.current;
+    assert!(!s.tasks[cur].is_idle, "idle task cannot block/sleep");
+    s.tasks[cur].blocked = true;
+    s.tasks[cur].state = TaskState::Blocked;
+    s.tasks[cur].wake_reason = None;
+    s.tasks[cur].waiting_on = wq.map(WaitQueueRef);
+    if let Some(q) = wq {
+        // SAFETY: `q` is valid and protected by `CritSec`.
+        unsafe { (*q).insert(cur as u8, s.tasks[cur].prio) };
+    }
+    if let Some(dl) = deadline {
+        s.delay.insert(cur as u8, dl);
+    }
+    arch::pend_context_switch();
+    cur
+}
 
-    let cur = crit::with_crit(|cs| {
-        // SAFETY: Protected by `CritSec`.
-        let s = unsafe { SCHED.get_mut(cs) };
-        let cur = s.current;
-        assert!(!s.tasks[cur].is_idle, "idle task cannot block/sleep");
-        s.tasks[cur].blocked = true;
-        s.tasks[cur].state = TaskState::Blocked;
-        s.tasks[cur].wake_reason = None;
-        s.tasks[cur].waiting_on = wq.map(WaitQueueRef);
-        if let Some(q) = wq {
-            // SAFETY: `q` is valid and protected by `CritSec`.
-            unsafe { (*q).insert(cur as u8, s.tasks[cur].prio) };
-        }
-        if let Some(dl) = deadline {
-            s.delay.insert(cur as u8, dl);
-        }
-        arch::pend_context_switch();
-        cur
-    });
-
+/// Complete a block prepared with `prepare_block_in_crit` by waiting for the
+/// context switch and returning the `WakeReason`.
+pub(crate) fn finish_block(cur: usize) -> WakeReason {
     sync_barrier();
-
     crit::with_crit(|cs| {
         // SAFETY: Protected by `CritSec`.
         unsafe { SCHED.get_mut(cs) }.tasks[cur]
@@ -575,6 +573,15 @@ pub(crate) fn block_on_wait_queue(
             .take()
             .expect("task woken without WakeReason")
     })
+}
+
+/// Block the currently running task on `wq` with an optional wake deadline.
+pub(crate) fn block_on_wait_queue(
+    wq: Option<*mut WaitQueue<{ config::MAX_TASKS }>>,
+    deadline: Option<u32>,
+) -> WakeReason {
+    let cur = crit::with_crit(|cs| prepare_block_in_crit(cs, wq, deadline));
+    finish_block(cur)
 }
 
 /// Wake `id` with `WakeReason::Signaled` inside an existing critical section.
@@ -652,6 +659,12 @@ pub fn sleep_until(last_wake: &mut u32, period: u32) -> bool {
     let _ = block_current(Some(next_wake));
     *last_wake = next_wake;
     true
+}
+
+/// Return the current 32-bit system tick counter inside an existing critical section.
+pub(crate) fn tick_count_in_crit(cs: &crit::CritSec) -> u32 {
+    // SAFETY: Protected by `CritSec`.
+    unsafe { SCHED.get_mut(cs).tick_count }
 }
 
 /// Return the current 32-bit system tick counter.

@@ -117,7 +117,8 @@ Invoke-FerrosCase -Name "stage4-sleep-idle-panic" -CargoArgs @("--features", "te
 )
 
 Invoke-FerrosCase -Name "stage5a" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
-    "Clock measurement: 6,250,000 instrs =",
+    "Clock measurement: 6,250,000 instrs = 200 ticks",
+    "Test 12 (Timer0 lost-wakeup sweep for Sem/Queue/Event): PASS",
     "Test 2 (waiters wake prio order + FIFO equals [B,D,A,C]): PASS",
     "Test 3 (direct handoff prevents stealing & max bound): PASS",
     "Test 4 (timeouts never early & removed from both lists): PASS",
