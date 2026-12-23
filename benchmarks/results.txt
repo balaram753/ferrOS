@@ -1,0 +1,28 @@
+Instructions executed per operation (lower is better)
+                                FreeRTOS     FreeRTOS+checks              ferros
+calibration                            2                   2                   2
+yield_switch                          57                 127                 196
+sem_uncontended                       78                 131                  72
+mutex_uncontended                    101                 159                 136
+queue_uncontended                    135                 188                 155
+sem_pingpong                         574                 937                 625
+queue_handoff                        556                 859                 650
+event_wake                           396                 595                 603
+resume_suspend                       259                 453                 428
+mutex_contended_pi                  1225                1927                1537
+isr_to_task                          173                 282                 315
+tick_isr                              52                  52                  83
+notify_wake                          310                 521                   -
+
+Program size in bytes
+   text	   data	    bss	    dec	    hex	filename
+  11520	      4	  14416	  25940	   6554	FreeRTOS.elf
+  12576	      4	  14764	  27344	   6ad0	FreeRTOS+checks.elf
+  29320	   2168	  11272	  42760	   a708	ferros.elf
+
+FreeRTOS priority inheritance check
+low after mid(3) blocks on M1: 3
+after high(6) blocks on M2: mid=6 low=3
+holding M1+M2, waiter(5) on M1: me=5
+M1 released, still holding M2 (no waiters): me=5
+both released: me=1
