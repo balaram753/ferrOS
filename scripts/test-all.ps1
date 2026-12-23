@@ -116,7 +116,7 @@ Invoke-FerrosCase -Name "stage4-sleep-idle-panic" -CargoArgs @("--features", "te
     "idle task cannot block/sleep"
 )
 
-Invoke-FerrosCase -Name "stage5a" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
+Invoke-FerrosCase -Name "stage5a" -CargoArgs @("--features", "test-stage5a") -ExpectedExit 0 -RequiredPatterns @(
     "Clock measurement: 6,250,000 instrs = 200 ticks",
     "Test 12 (Timer0 lost-wakeup sweep for Sem/Queue/Event): PASS",
     "Test 2 (waiters wake prio order + FIFO equals [B,D,A,C]): PASS",
@@ -132,9 +132,39 @@ Invoke-FerrosCase -Name "stage5a" -CargoArgs @() -ExpectedExit 0 -RequiredPatter
     "Stage 5A (WaitQueue, Semaphore, Queue, EventFlags): PASS"
 )
 
-Invoke-FerrosCase -Name "stage5a-suspend-crit-panic" -CargoArgs @("--features", "test-suspend-crit") -ExpectedExit 1 -RequiredPatterns @(
+Invoke-FerrosCase -Name "stage5a-suspend-crit-panic" -CargoArgs @("--features", "test-stage5a,test-suspend-crit") -ExpectedExit 1 -RequiredPatterns @(
     "[KERNEL PANIC]",
     "cannot suspend running task inside a critical section"
+)
+
+Invoke-FerrosCase -Name "stage5b" -CargoArgs @() -ExpectedExit 0 -RequiredPatterns @(
+    "Test 1 (PI ON: high task wait =",
+    "Test 2 (3-task, 2-mutex PI chain -> prio 3): PASS",
+    "Test 3 (2 mutexes unlocked in both orders): PASS",
+    "Test 4 (waiter timeout drops chain priorities): PASS",
+    "Test 5 (set_priority on owner/waiter/boosted): PASS",
+    "Test 7 (suspended owner & suspended waiter): PASS",
+    "Test 8 (5 tasks, 3 mutexes, 10000 locks, exact counters): PASS",
+    "Stage 5B (Mutex with Priority Inheritance): PASS"
+)
+
+Invoke-FerrosCase -Name "stage5b-no-pi" -CargoArgs @("--features", "test-no-pi") -ExpectedExit 0 -RequiredPatterns @(
+    "Test 1 (PI OFF: high task wait ="
+)
+
+Invoke-FerrosCase -Name "stage5b-self-lock" -CargoArgs @("--features", "test-self-lock") -ExpectedExit 1 -RequiredPatterns @(
+    "[KERNEL PANIC]",
+    "Mutex self-lock detected: task"
+)
+
+Invoke-FerrosCase -Name "stage5b-deadlock" -CargoArgs @("--features", "test-deadlock") -ExpectedExit 1 -RequiredPatterns @(
+    "[KERNEL PANIC]",
+    "Mutex deadlock cycle detected: task"
+)
+
+Invoke-FerrosCase -Name "stage5b-mutex-exit" -CargoArgs @("--features", "test-mutex-exit") -ExpectedExit 1 -RequiredPatterns @(
+    "[KERNEL PANIC]",
+    "exited while holding a mutex"
 )
 
 Write-Host "ALL TESTS PASSED"

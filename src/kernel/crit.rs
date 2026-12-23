@@ -65,6 +65,12 @@ impl<T> SyncCell<T> {
         // section on a single-core MCU) and the caller guarantees no aliasing.
         unsafe { &mut *self.0.get() }
     }
+
+    /// Return the raw pointer to the underlying `T`.
+    #[inline]
+    pub const fn as_ptr(&self) -> *mut T {
+        self.0.get()
+    }
 }
 
 // SAFETY: `SyncCell<T>` is `Sync` because all mutable access requires a

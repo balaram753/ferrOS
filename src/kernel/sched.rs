@@ -44,10 +44,18 @@ struct WaitQueueRef(*mut WaitQueue<{ config::MAX_TASKS }>);
 // single-core MCU while the target `WaitQueue` is alive.
 unsafe impl Send for WaitQueueRef {}
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) struct MutexRef(pub(crate) *mut u8);
+
+// SAFETY: `MutexRef` is only dereferenced inside a `CritSec` on a single-core
+// MCU and points to a `'static` `MutexInner`.
+unsafe impl Send for MutexRef {}
+
 #[derive(Copy, Clone)]
 struct Tcb {
     sp: u32,
     state: TaskState,
+    base_prio: u8,
     prio: u8,
     slice_remaining: u32,
     is_idle: bool,
@@ -55,6 +63,8 @@ struct Tcb {
     suspended: bool,
     wake_reason: Option<WakeReason>,
     waiting_on: Option<WaitQueueRef>,
+    waiting_mutex: Option<MutexRef>,
+    held_head: Option<MutexRef>,
     stack_top: usize,
     canary_addr: usize,
     switch_count: u32,
@@ -65,6 +75,7 @@ impl Tcb {
         Self {
             sp: 0,
             state: TaskState::Dormant,
+            base_prio: (config::MAX_PRIORITIES - 1) as u8,
             prio: (config::MAX_PRIORITIES - 1) as u8,
             slice_remaining: config::TIME_SLICE_TICKS,
             is_idle: false,
@@ -72,6 +83,8 @@ impl Tcb {
             suspended: false,
             wake_reason: None,
             waiting_on: None,
+            waiting_mutex: None,
+            held_head: None,
             stack_top: 0,
             canary_addr: 0,
             switch_count: 0,
@@ -79,7 +92,7 @@ impl Tcb {
     }
 }
 
-struct Scheduler {
+pub(crate) struct Scheduler {
     tasks: [Tcb; config::MAX_TASKS],
     ready: ReadyLists<{ config::MAX_TASKS }, { config::MAX_PRIORITIES }>,
     delay: DelayList<{ config::MAX_TASKS }>,
@@ -196,6 +209,7 @@ fn create_task_internal<const N: usize>(
         s.tasks[id] = Tcb {
             sp,
             state,
+            base_prio: prio,
             prio,
             slice_remaining: config::TIME_SLICE_TICKS,
             is_idle,
@@ -203,6 +217,8 @@ fn create_task_internal<const N: usize>(
             suspended,
             wake_reason: None,
             waiting_on: None,
+            waiting_mutex: None,
+            held_head: None,
             stack_top: top,
             canary_addr,
             switch_count: 0,
@@ -267,6 +283,11 @@ pub extern "C" fn task_exit_handler() -> ! {
         let s = unsafe { SCHED.get_mut(cs) };
         let cur = s.current;
         assert!(!s.tasks[cur].is_idle, "idle task cannot exit");
+        assert!(
+            s.tasks[cur].held_head.is_none(),
+            "task {} exited while holding a mutex",
+            cur
+        );
         s.ready.remove(cur as u8);
         s.delay.remove(cur as u8);
         if let Some(wq) = s.tasks[cur].waiting_on.take() {
@@ -388,7 +409,8 @@ pub fn resume_from_isr(id: usize) {
     let _ = resume_inner(id);
 }
 
-/// Change task `id`'s priority (`0`..`30`). Panics if `id` is the idle task.
+/// Change task `id`'s base priority (`0`..`30`) and recalculate its effective
+/// priority (plus any inheritance chain if it is blocked on a mutex).
 pub fn set_priority(id: usize, new_prio: u8) {
     assert!(
         (new_prio as usize) < config::MAX_PRIORITIES - 1,
@@ -400,37 +422,91 @@ pub fn set_priority(id: usize, new_prio: u8) {
         assert!(id < s.count, "invalid task id");
         assert!(!s.tasks[id].is_idle, "cannot change idle task priority");
 
-        s.tasks[id].prio = new_prio;
-        match s.tasks[id].state {
-            TaskState::Ready => {
-                s.ready.remove(id as u8);
-                s.ready.push_back(id as u8, new_prio);
-                if is_started() && new_prio < s.tasks[s.current].prio {
-                    arch::pend_context_switch();
-                    return true;
-                }
-            }
-            TaskState::Running => {
-                if is_started()
-                    && s.ready.highest_ready().is_some_and(|hp| hp < new_prio)
-                {
-                    arch::pend_context_switch();
-                    return true;
-                }
-            }
-            TaskState::Blocked | TaskState::Suspended => {
-                if let Some(wq) = s.tasks[id].waiting_on {
-                    // SAFETY: Protected by `CritSec`; `wq` is valid while task is waiting on it.
-                    unsafe { (*wq.0).reposition(id as u8, new_prio) };
-                }
-            }
-            _ => {}
-        }
-        false
+        s.tasks[id].base_prio = new_prio;
+        recalculate_priority_chain(s, id)
     });
     if need_barrier {
         sync_barrier();
     }
+}
+
+/// Apply effective priority `new_eff` to task `id` and reposition it in
+/// whichever ready list or wait queue it currently resides in.
+fn apply_effective_priority(s: &mut Scheduler, id: usize, new_eff: u8) -> bool {
+    let old_eff = s.tasks[id].prio;
+    if new_eff == old_eff {
+        return false;
+    }
+    s.tasks[id].prio = new_eff;
+    match s.tasks[id].state {
+        TaskState::Ready => {
+            s.ready.remove(id as u8);
+            s.ready.push_back(id as u8, new_eff);
+            if is_started() && new_eff < s.tasks[s.current].prio {
+                arch::pend_context_switch();
+                return true;
+            }
+        }
+        TaskState::Running => {
+            if is_started()
+                && s.ready.highest_ready().is_some_and(|hp| hp < new_eff)
+            {
+                arch::pend_context_switch();
+                return true;
+            }
+        }
+        TaskState::Blocked | TaskState::Suspended => {
+            if let Some(wq) = s.tasks[id].waiting_on {
+                // SAFETY: Protected by `CritSec`; `wq` is valid while task is waiting on it.
+                unsafe { (*wq.0).reposition(id as u8, new_eff) };
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Recalculate `start_id`'s effective priority from `base_prio` and all held
+/// mutexes, then walk up `waiting_mutex -> owner` iteratively (no recursion).
+fn recalculate_priority_chain(s: &mut Scheduler, start_id: usize) -> bool {
+    let mut need_preempt = false;
+    let mut cur = start_id;
+    for _ in 0..config::MAX_TASKS {
+        let mut eff = s.tasks[cur].base_prio;
+        #[cfg(not(feature = "test-no-pi"))]
+        {
+            let mut m = s.tasks[cur].held_head;
+            while let Some(mref) = m {
+                // SAFETY: Protected by `CritSec`; `mref` points to a `'static` `MutexMeta`.
+                let (top_waiter, next_m) = unsafe { crate::kernel::sync::mutex_meta_info(mref) };
+                if let Some(w) = top_waiter {
+                    eff = eff.min(s.tasks[w as usize].prio);
+                }
+                m = next_m;
+            }
+        }
+
+        let old_eff = s.tasks[cur].prio;
+        if apply_effective_priority(s, cur, eff) {
+            need_preempt = true;
+        }
+        if eff == old_eff {
+            break;
+        }
+
+        #[cfg(not(feature = "test-no-pi"))]
+        {
+            if let Some(wm) = s.tasks[cur].waiting_mutex {
+                // SAFETY: Protected by `CritSec`.
+                if let Some(owner) = unsafe { crate::kernel::sync::mutex_owner(wm) } {
+                    cur = owner;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    need_preempt
 }
 
 /// Create the idle task at priority 31 and start the highest-priority ready task via `SVC`.
@@ -509,7 +585,14 @@ fn wake_task_locked(s: &mut Scheduler, id: usize, reason: WakeReason) -> WakeRes
         // SAFETY: Protected by `CritSec`; `wq` is valid while task is waiting on it.
         unsafe { (*wq.0).remove(id as u8) };
     }
+    let timed_out_mutex = if reason == WakeReason::Timeout {
+        s.tasks[id].waiting_mutex.take()
+    } else {
+        s.tasks[id].waiting_mutex = None;
+        None
+    };
 
+    let mut preempt = false;
     if !s.tasks[id].suspended && s.tasks[id].state == TaskState::Blocked {
         let prio = s.tasks[id].prio;
         s.tasks[id].state = TaskState::Ready;
@@ -517,10 +600,24 @@ fn wake_task_locked(s: &mut Scheduler, id: usize, reason: WakeReason) -> WakeRes
         s.ready.push_back(id as u8, prio);
         if is_started() && prio < s.tasks[s.current].prio {
             arch::pend_context_switch();
-            return WakeResult::WokenPreempt;
+            preempt = true;
         }
     }
-    WakeResult::WokenNoSwitch
+
+    if let Some(wm) = timed_out_mutex {
+        // SAFETY: Protected by `CritSec`.
+        if let Some(owner) = unsafe { crate::kernel::sync::mutex_owner(wm) } {
+            if recalculate_priority_chain(s, owner) {
+                preempt = true;
+            }
+        }
+    }
+
+    if preempt {
+        WakeResult::WokenPreempt
+    } else {
+        WakeResult::WokenNoSwitch
+    }
 }
 
 /// Block the currently running task with an optional wake deadline, and
@@ -714,6 +811,59 @@ pub fn on_systick() {
             arch::pend_context_switch();
         }
     });
+}
+
+/// Return task `id`'s current effective priority.
+pub fn task_priority(id: usize) -> u8 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).tasks[id].prio }
+    })
+}
+
+/// Return task `id`'s base priority.
+pub fn task_base_priority(id: usize) -> u8 {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).tasks[id].base_prio }
+    })
+}
+
+/// Access scheduler internals inside an existing critical section (for `Mutex`).
+pub(crate) fn with_sched_in_crit<R>(
+    cs: &crit::CritSec,
+    f: impl FnOnce(&mut Scheduler) -> R,
+) -> R {
+    // SAFETY: Protected by `CritSec`.
+    f(unsafe { SCHED.get_mut(cs) })
+}
+
+pub(crate) fn sched_current(s: &Scheduler) -> usize {
+    s.current
+}
+
+pub(crate) fn sched_held_head(s: &Scheduler, id: usize) -> Option<MutexRef> {
+    s.tasks[id].held_head
+}
+
+pub(crate) fn sched_set_held_head(s: &mut Scheduler, id: usize, head: Option<MutexRef>) {
+    s.tasks[id].held_head = head;
+}
+
+pub(crate) fn sched_waiting_mutex(s: &Scheduler, id: usize) -> Option<MutexRef> {
+    s.tasks[id].waiting_mutex
+}
+
+pub(crate) fn sched_set_waiting_mutex(s: &mut Scheduler, id: usize, m: Option<MutexRef>) {
+    s.tasks[id].waiting_mutex = m;
+}
+
+pub(crate) fn sched_recalc_chain(s: &mut Scheduler, id: usize) -> bool {
+    recalculate_priority_chain(s, id)
+}
+
+pub(crate) fn sched_wake_signaled(s: &mut Scheduler, id: usize) -> WakeResult {
+    wake_task_locked(s, id, WakeReason::Signaled)
 }
 
 /// Return task's remaining time slice ticks.
