@@ -202,12 +202,18 @@ foreach ($profile in @("dev", "release")) {
     )
 
     Invoke-FerrosCase -Name "$profile/stage7" -CargoArgs ($profArgs + @("--features", "test-stage7")) -ExpectedExit 0 -RequiredPatterns @(
-        "Test 7 (no false alarms, near-full stack, MPU guard readback OK): PASS",
-        "Test 8 (switch cycles):",
+        "Test 7 (no false alarms,",
+        "idle_guard_checks=",
+        "MPU readback OK): PASS",
+        "Test 8 (switch cost, QEMU -icount shift=5, not real hardware cycles):",
         "Stage 7 (MPU stack protection): PASS"
     )
 
     Invoke-FerrosCase -Name "$profile/stage7-mpu-recursion" -CargoArgs ($profArgs + @("--features", "test-mpu-recursion")) -ExpectedExit 1 -RequiredPatterns @(
+        "STACK OVERFLOW: task 0"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage7-mpu-auto" -CargoArgs ($profArgs + @("--features", "test-mpu-auto")) -ExpectedExit 1 -RequiredPatterns @(
         "STACK OVERFLOW: task 0"
     )
 
@@ -232,6 +238,10 @@ foreach ($profile in @("dev", "release")) {
     )
 
     Invoke-FerrosCase -Name "$profile/stage7-mpu-msp" -CargoArgs ($profArgs + @("--features", "test-mpu-msp")) -ExpectedExit 1 -RequiredPatterns @(
+        "STACK OVERFLOW: MSP"
+    )
+
+    Invoke-FerrosCase -Name "$profile/stage7-mpu-msp-isr" -CargoArgs ($profArgs + @("--features", "test-mpu-msp-isr")) -ExpectedExit 1 -RequiredPatterns @(
         "STACK OVERFLOW: MSP"
     )
 }

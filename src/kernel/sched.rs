@@ -535,9 +535,18 @@ fn recalculate_priority_chain(s: &mut Scheduler, start_id: usize) -> bool {
     need_preempt
 }
 
+/// Return the idle task's ID (valid after `sched::start()`).
+pub fn idle_task_id() -> usize {
+    crit::with_crit(|cs| {
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHED.get_mut(cs).idle_id }
+    })
+}
+
 /// Create the idle task at priority 31 and launch the highest-priority ready
 /// task via `SVC`.
 pub fn start() -> ! {
+    arch::init_mpu();
     arch::set_exception_priorities();
     create_task_internal(
         IDLE_STACK.take(),
