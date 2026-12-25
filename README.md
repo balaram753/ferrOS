@@ -1,10 +1,60 @@
 # ferrOS
 
-`ferros` is a small, preemptive, `#![no_std]` `#![no_main]` real-time operating system (RTOS) kernel written from scratch in stable Rust for ARM Cortex-M3 (`thumbv7m-none-eabi`, QEMU `lm3s6965evb`). It has **zero external crates**, **zero heap allocation**, and **zero `static mut`**, with all CPU-specific code isolated behind `src/arch/mod.rs`.
+A small, preemptive real-time operating system kernel, written from scratch in Rust. It runs on ARM Cortex-M3 (in QEMU) and on real ESP8266 hardware.
 
-Status: work in progress. We are actively working on ferrOS and will keep updating it for better performance.
+**On an ESP8266, ferrOS beats FreeRTOS with comparable safety checks enabled in 8 of 13 benchmarks.** Its checks are always on, and it uses no external crates, no heap, and no `static mut`.
 
-## Benchmarks (QEMU only)
+| | ferrOS | FreeRTOS + checks | |
+|---|---|---|---|
+| Semaphore give + take | **140** | 216 | 35% faster |
+| Semaphore ping-pong | **1352** | 1817 | 26% faster |
+| Simulated network scan, per frame | **2373** | 2870 | 17% faster |
+| Queue to a waiting task | **1422** | 1672 | 15% faster |
+| Event wakes a task | **1298** | 1477 | 12% faster |
+
+CPU cycles on a NodeMCU, lower is better. [Full results](#benchmarks), including the tests FreeRTOS wins.
+
+Status: work in progress. It has not been through long-term testing, so do not use it in products yet.
+
+## Why ferrOS
+
+- **Safety checks are always on.** Stack overflow detection, misuse checks, deadlock reports and CPU statistics are part of the kernel. In FreeRTOS, similar checks are optional and slow it down.
+- **Rust prevents common mistakes at compile time.** Data behind a `Mutex<T>` cannot be reached without locking it, the lock is released automatically, and queues are typed.
+- **Everything is static.** No heap means no fragmentation and no allocation failures while running.
+- **Small and readable.** There are no dependencies, and all CPU-specific code sits behind `src/arch/mod.rs`.
+
+FreeRTOS is still the better choice for proven reliability, wide hardware support, Wi-Fi and networking, and the lowest task-switch and interrupt cost.
+
+## Benchmarks
+
+### ESP8266, real hardware
+
+CPU cycles per operation on a NodeMCU at 52 MHz. Lower is better. **Bold** marks the lower of ferrOS and FreeRTOS + checks.
+
+| Operation | FreeRTOS | FreeRTOS + checks | ferrOS |
+|---|---|---|---|
+| Task switch | 267 | **401** | 464 |
+| Semaphore give + take | 158 | 216 | **140** |
+| Mutex lock + unlock | 213 | 287 | **268** |
+| Queue send + receive | 228 | **278** | 283 |
+| Semaphore ping-pong | 1389 | 1817 | **1352** |
+| Queue to waiting task | 1307 | 1672 | **1422** |
+| Event wakes a task | 1122 | 1477 | **1298** |
+| Resume + suspend | 745 | 1037 | **992** |
+| Contended mutex | 2868 | 3718 | **3321** |
+| Interrupt to task | 339 | **507** | 560 |
+| Tick interrupt | 344 | **347** | 472 |
+| Scan: one frame | 2439 | 2870 | **2373** |
+| Scan: wake-up delay | 438 | **591** | 613 |
+
+- "FreeRTOS + checks" turns on asserts, stack overflow checks and run-time stats. ferrOS always has similar checks on, so this is the closer comparison.
+- ferrOS is lower in 8 of 13 tests against FreeRTOS + checks, and in 3 of 13 against plain FreeRTOS.
+- FreeRTOS-Kernel V11.3.3 has no official port for this chip, so the one used here was written for this benchmark. It shares its design with the ferrOS port.
+- The scan is simulated: both kernels process the same 1,300 generated Wi-Fi beacon frames. Both found all 24 networks and dropped no frames. ferrOS has no Wi-Fi driver.
+- Median of 3 runs. FreeRTOS has 2, because one of its runs did not complete.
+- See [benchmarks/esp8266/README.md](benchmarks/esp8266/README.md) for how to reproduce them.
+
+### Cortex-M3, QEMU
 
 Instructions executed per operation. Lower is better.
 
@@ -15,37 +65,38 @@ Instructions executed per operation. Lower is better.
 
 | Operation | FreeRTOS | FreeRTOS + checks | ferrOS |
 |---|---|---|---|
-| Task switch | 57 | 127 | 196 |
-| Semaphore give + take | 78 | 131 | 72 |
-| Mutex lock + unlock | 101 | 159 | 136 |
-| Queue send + receive | 135 | 188 | 155 |
-| Semaphore ping-pong | 574 | 937 | 625 |
-| Queue to a waiting task | 556 | 859 | 650 |
-| Event flag wakes a task | 396 | 595 | 603 |
-| Resume + suspend | 259 | 453 | 428 |
-| Mutex with a waiting task | 1225 | 1927 | 1537 |
-| Interrupt to task | 173 | 282 | 315 |
-| Tick interrupt | 52 | 52 | 83 |
+| Task switch | 57 | **127** | 193 |
+| Semaphore give + take | 78 | 131 | **65** |
+| Mutex lock + unlock | 101 | 159 | **127** |
+| Queue send + receive | 135 | 188 | **137** |
+| Semaphore ping-pong | 574 | 937 | **596** |
+| Queue to a waiting task | 556 | 859 | **624** |
+| Event flag wakes a task | 396 | 595 | **586** |
+| Resume + suspend | 259 | 453 | **423** |
+| Mutex with a waiting task | 1225 | 1927 | **1495** |
+| Interrupt to task | 173 | **282** | 310 |
+| Tick interrupt | 52 | **52** | 69 |
 
 - Measured in QEMU 8.2.2 (lm3s6965evb), not on real hardware. These are instruction counts, not time or CPU cycles, and averages, not worst cases.
-- Compared with FreeRTOS-Kernel V11.3.3, built with -O2 and link-time optimisation.
-- "FreeRTOS + checks" turns on asserts, stack overflow checks and run-time stats. ferrOS always has similar checks on, plus an MPU stack guard.
-- ferrOS is lower in 7 of 11 tests against FreeRTOS + checks, and in 1 of 11 against plain FreeRTOS.
-- We are working on task switching and interrupt handling next, and will update these numbers.
+- ferrOS is lower in 8 of 11 tests against FreeRTOS + checks, and in 1 of 11 against plain FreeRTOS. It also has an MPU stack guard here.
 - See [benchmarks/README.md](benchmarks/README.md) for how to reproduce them.
+
+## Run it on an ESP8266
+
+`examples/esp8266_demo.rs` runs a self-test, then blinks the LED and prints statistics over USB. See [esp8266/README.md](esp8266/README.md) to build and flash it on a NodeMCU.
 
 ## Features
 
-- **Boot & Fault Handling**: Hand-written vector table, `.data`/`.bss` initialization, LM3S6965 UART0 `print!`/`println!` macros, panic handler, and `HardFault`/`MemManage` register + `CFSR`/`HFSR`/`MMFAR` dumper.
+- **Boot & Fault Handling (Cortex-M3)**: Hand-written vector table, `.data`/`.bss` initialization, LM3S6965 UART0 `print!`/`println!` macros, panic handler, and `HardFault`/`MemManage` register + `CFSR`/`HFSR`/`MMFAR` dumper.
 - **Tasks & Scheduler**: Static TCBs and caller-supplied `StaticStack<N>` stacks, separate `MSP`/`PSP`, 32 fixed priorities (`0` = highest, `31` = idle `WFI`), O(1) `CLZ` ready-bitmap lookup, and round-robin time slicing.
-- **Context Switching**: First task launched via `SVCall` (`EXC_RETURN = 0xFFFFFFFD`), deferred switches via lowest-priority `PendSV` saving/restoring `r4-r11`.
+- **Context Switching (Cortex-M3)**: First task launched via `SVCall` (`EXC_RETURN = 0xFFFFFFFD`), deferred switches via lowest-priority `PendSV` saving/restoring `r4-r11`.
 - **Time**: 1 kHz `SysTick` with 64-bit monotonic cycle timestamps, wrap-safe tick comparisons, `sleep()`, and drift-free `sleep_until()`.
 - **Synchronization**:
   - `Mutex<T>` with RAII `!Send` guard and transitive priority inheritance (including nested locks, out-of-order unlocks, waiter timeouts, `set_priority`, and deadlock cycle detection).
   - Counting `Semaphore`, 32-bit `EventFlags` (`Any`/`All`, optional clear), and bounded `Queue<T, N>` with `MaybeUninit` storage.
   - Try, wait-forever, and timeout variants; highest-priority waiter woken first; ISR-safe `*_from_isr` variants.
 - **Software Timers**: Fixed pool (`MAX_TIMERS`) of one-shot and periodic timers with generation-checked handles, running callbacks in a dedicated timer service task.
-- **Stack Protection**: Hardware MPU 32-byte no-access guards under both `MSP` and the running task's `PSP`, plus `0xDEAD_BEEF` stack canaries and high-water marks.
+- **Stack Protection (Cortex-M3)**: Hardware MPU 32-byte no-access guards under both `MSP` and the running task's `PSP`, plus `0xDEAD_BEEF` stack canaries and high-water marks.
 - **Diagnostics**: Per-task 64-bit CPU usage & stack stats (`print_cpu_stats()`) and idle-task `[POSSIBLE DEADLOCK]` detection.
 
 ## Windows + WSL Setup
@@ -147,8 +198,11 @@ fn panic(info: &PanicInfo) -> ! {
 
 ## Known Limitations
 
-- **QEMU-only testing**: Tested only in QEMU (`lm3s6965evb`), never on real Cortex-M3 silicon. Real hardware requires configuring the PLL/clock tree in `Reset_Handler` to match `config::CPU_CLOCK_HZ` and replacing semihosting exit.
-- **Not real hardware cycle counts**: QEMU runs with `-icount shift=5` (`32 ns`/instruction, `12.5 MHz` SysTick), so timing and switch-cost figures reflect QEMU instruction counts, not real hardware cycle counts.
+- **Limited hardware testing**: The ESP8266 port has only had short runs on one NodeMCU. The Cortex-M3 port has been tested only in QEMU (`lm3s6965evb`), never on real Cortex-M silicon, which needs its own clock setup in `Reset_Handler` and a replacement for semihosting exit.
+- **No Wi-Fi or networking**: The ESP8266 radio needs Espressif's closed driver, which ferrOS does not support.
+- **No MPU on the ESP8266**: There, a stack overflow is found at the next task switch rather than immediately.
+- **Failing test**: Stage 8 on Cortex-M3 fails its false deadlock report check with Rust 1.100.1.
+- **QEMU numbers are not cycle counts**: QEMU runs with `-icount shift=5` (`32 ns`/instruction, `12.5 MHz` SysTick), so timing and switch-cost figures reflect QEMU instruction counts, not real hardware cycle counts.
 - **No task isolation**: All tasks run in privileged Thread mode (`CONTROL.nPRIV = 0`); the MPU protects stack guard regions only, so there is no memory isolation between tasks.
 - **Guard-jump hazard**: A single large stack frame (`sub sp, #N` > 32 bytes) can skip over the 32-byte MPU guard without touching it; `context_switch` catches this on the next switch via SP-range and canary checks, not at the instant of the jump.
 - **Whole-system deadlock detection**: A possible deadlock is reported only when the entire system is stuck (only the idle task is runnable, no task has a deadline, and no software timer is active). Partial deadlocks among a subset of tasks while another task keeps running are not reported.

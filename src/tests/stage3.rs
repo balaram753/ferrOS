@@ -245,7 +245,7 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
     println!("Test 2 (high prio preempt on resume): PASS");
 
     // Test 3: Low-priority task makes no progress while higher one is ready
-    arch::init_systick(1199);
+    arch::init_systick(super::FAST_TICK);
     let before = LOW_COUNTER.load(Ordering::Relaxed);
     for _ in 0..20_000 {
         core::hint::spin_loop();
@@ -289,7 +289,7 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
     sched::resume(peer_a);
     sched::resume(peer_b);
     sched::resume(rr0); // peer_b's equal-priority peer
-    arch::init_systick(1199);
+    arch::init_systick(super::FAST_TICK);
     sched::set_priority(sup, 15);
     arch::stop_systick();
     sched::suspend(rr0);
@@ -301,7 +301,7 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
     EXPIRE_SUSPEND_MODE.store(2, Ordering::Release);
     sched::resume(peer_a);
     sched::resume(peer_b);
-    arch::init_systick(1199);
+    arch::init_systick(super::FAST_TICK);
     sched::set_priority(sup, 15);
     arch::stop_systick();
     if !log_matches(b"APaB") {
@@ -352,7 +352,11 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
     let idle_before = sched::idle_iterations();
     IDLE_WAKE_TICKS.store(0, Ordering::Release);
     arch::set_systick_hook(Some(systick_idle_wake_hook));
-    arch::init_systick(1199);
+    // The deadlock report printed on the way to idle takes a while on the LX106.
+    #[cfg(target_arch = "xtensa")]
+    arch::init_systick(config::CPU_CLOCK_HZ / config::TICK_RATE_HZ - 1);
+    #[cfg(target_arch = "arm")]
+    arch::init_systick(super::FAST_TICK);
     sched::suspend(sup);
     let idle_after = sched::idle_iterations();
     arch::stop_systick();

@@ -2,6 +2,7 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 use core::panic::PanicInfo;
 
@@ -46,7 +47,7 @@ pub extern "C" fn ferros_main() -> ! {
     arch::init_mpu();
 
     println!("========================================");
-    println!("ferros v0.1.2 (Cortex-M3 / lm3s6965evb)");
+    println!("ferros v0.1.2 ({})", arch::NAME);
 
     #[cfg(any(
         feature = "test-stage1",

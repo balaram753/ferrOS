@@ -1,7 +1,7 @@
 # ferros vs FreeRTOS on QEMU
 
 Compares ferros v0.1.2 with FreeRTOS-Kernel V11.3.3, ARM_CM3 port, on the QEMU `lm3s6965evb` machine.
-`results.txt` holds a reference run (QEMU 8.2.2, GCC 13.2.1, rustc 1.97.0). Other compiler versions give slightly different numbers.
+`results.txt` holds a reference run (QEMU 8.2.2, GCC 13.2.1, rustc 1.100.1). Other compiler versions give slightly different numbers.
 
 ## Run it (in WSL)
 
@@ -29,3 +29,5 @@ Both programs use the same task layout, loops and 1,000 operations per test. The
 - The checks in FreeRTOS+checks are similar to those in ferros, not identical. The ARM_CM3 port has no MPU guard.
 - These are averages, not worst-case times, so they say nothing about hard real-time guarantees.
 - ferros reaches its interrupt callback through a small registration layer. `isr_to_task` starts inside the callback, so that layer is not counted.
+
+The ESP8266 comparison, measured on real hardware, is in [esp8266/](esp8266/README.md).

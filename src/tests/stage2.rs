@@ -1,3 +1,4 @@
+#[cfg(target_arch = "arm")]
 use core::arch::naked_asm;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use ferros::arch;
@@ -48,8 +49,11 @@ extern "C" fn yield_task_a(_arg: usize) -> ! {
         "Exception priorities: SVCall={:#04x}, SysTick={:#04x}, PendSV={:#04x}",
         svc, systick, pendsv
     );
+    #[cfg(target_arch = "arm")]
     assert_eq!(svc, 0x40);
+    #[cfg(target_arch = "arm")]
     assert_eq!(systick, 0xC0);
+    #[cfg(target_arch = "arm")]
     assert_eq!(pendsv, 0xE0);
 
     for _ in 0..3 {
@@ -77,10 +81,10 @@ extern "C" fn yield_task_a(_arg: usize) -> ! {
     );
     assert_eq!(exited, 1, "returning task did not reach task_exit_handler");
 
-    let t_asm0 = sched::create_task(STACK3.take(), reg_loop_task, 0x1000_0000, 10);
-    let t_asm1 = sched::create_task(STACK4.take(), reg_loop_task, 0x2000_0000, 10);
-    let t_asm2 = sched::create_task(STACK5.take(), reg_loop_task, 0x3000_0000, 10);
-    arch::init_systick(1199);
+    let t_asm0 = sched::create_task(STACK3.take(), reg_loop_entry, 0x1000_0000, 10);
+    let t_asm1 = sched::create_task(STACK4.take(), reg_loop_entry, 0x2000_0000, 10);
+    let t_asm2 = sched::create_task(STACK5.take(), reg_loop_entry, 0x3000_0000, 10);
+    arch::init_systick(super::FAST_TICK);
 
     while sched::total_switches() < 10_000 {
         sched::yield_now();
@@ -133,6 +137,7 @@ extern "C" fn yield_task_b(_arg: usize) -> ! {
 
 extern "C" fn returning_task(_arg: usize) {}
 
+#[cfg(target_arch = "arm")]
 extern "C" fn reg_corrupt_fail(got: u32, expected: u32, reg_num: u32) -> ! {
     arch::stop_systick();
     let task_idx = expected >> 28;
@@ -143,6 +148,73 @@ extern "C" fn reg_corrupt_fail(got: u32, expected: u32, reg_num: u32) -> ! {
     arch::exit_qemu(false);
 }
 
+#[cfg(target_arch = "xtensa")]
+unsafe extern "C" {
+    fn reg_loop_task(arg: usize) -> !;
+}
+
+#[cfg(target_arch = "xtensa")]
+extern "C" fn reg_loop_fail(expected: u32, sum: u32) -> ! {
+    arch::stop_systick();
+    println!("FAIL: asm task {:#010x}: registers or SAR changed, xor={:#010x}", expected, sum);
+    arch::exit_qemu(false);
+}
+
+// Fill every register that is not the stack pointer with a value derived from
+// the task argument, then check them forever while other tasks preempt us.
+#[cfg(target_arch = "xtensa")]
+core::arch::global_asm!(
+    ".section .text.reg_loop_task, \"ax\"",
+    ".literal_position",
+    ".balign 4",
+    ".global reg_loop_task",
+    "reg_loop_task:",
+    "extui a3, a2, 28, 4",
+    "ssr a3",
+    "addi a3, a2, 3", "addi a4, a2, 4", "addi a5, a2, 5", "addi a6, a2, 6",
+    "addi a7, a2, 7", "addi a8, a2, 8", "addi a9, a2, 9", "addi a10, a2, 10",
+    "addi a11, a2, 11", "addi a12, a2, 12", "addi a13, a2, 13",
+    "addi a14, a2, 14", "addi a15, a2, 15", "addi a0, a2, 1",
+    "1:",
+    "addi a0, a0, 2",  "bne a0, a3, 9f",
+    "addi a0, a0, 1",  "bne a0, a4, 9f",
+    "addi a0, a0, 1",  "bne a0, a5, 9f",
+    "addi a0, a0, 1",  "bne a0, a6, 9f",
+    "addi a0, a0, 1",  "bne a0, a7, 9f",
+    "addi a0, a0, 1",  "bne a0, a8, 9f",
+    "addi a0, a0, 1",  "bne a0, a9, 9f",
+    "addi a0, a0, 1",  "bne a0, a10, 9f",
+    "addi a0, a0, 1",  "bne a0, a11, 9f",
+    "addi a0, a0, 1",  "bne a0, a12, 9f",
+    "addi a0, a0, 1",  "bne a0, a13, 9f",
+    "addi a0, a0, 1",  "bne a0, a14, 9f",
+    "addi a0, a0, 1",  "bne a0, a15, 9f",
+    "addi a0, a0, -15", "bne a0, a2, 9f",
+    // SAR must still hold the task number (top 4 bits of the argument).
+    "rsr a0, sar", "extui a3, a2, 28, 4", "bne a0, a3, 9f",
+    // ASM_LOOP_COUNTS[task - 1] += 1
+    "movi a4, {counts}", "addx4 a4, a3, a4", "addi a4, a4, -4",
+    "l32i a0, a4, 0", "addi a0, a0, 1", "s32i a0, a4, 0",
+    "addi a3, a2, 3", "addi a4, a2, 4", "addi a0, a2, 1",
+    "j 1b",
+    "9:",
+    "xor a3, a0, a2",
+    "rsil a4, 15",
+    "movi a0, {fail}",
+    "callx0 a0",
+    counts = sym ASM_LOOP_COUNTS,
+    fail = sym reg_loop_fail,
+);
+
+#[cfg(target_arch = "xtensa")]
+extern "C" fn reg_loop_entry(arg: usize) -> ! {
+    // SAFETY: `reg_loop_task` never returns and only uses its own registers.
+    unsafe { reg_loop_task(arg) }
+}
+#[cfg(target_arch = "arm")]
+use reg_loop_task as reg_loop_entry;
+
+#[cfg(target_arch = "arm")]
 #[unsafe(naked)]
 extern "C" fn reg_loop_task(_arg: usize) -> ! {
     naked_asm!(
@@ -229,7 +301,9 @@ pub fn run() -> ! {
         arch::is_primask_set() as u8,
         sched::is_started()
     );
+    #[cfg(target_arch = "arm")]
     assert!(arch::read_ccr_stkalign());
+    #[cfg(target_arch = "arm")]
     assert!(arch::is_primask_set());
     assert!(!sched::is_started());
 

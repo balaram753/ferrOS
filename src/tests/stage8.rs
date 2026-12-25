@@ -136,6 +136,9 @@ fn active_timer_cb(_h: TimerHandle, _arg: usize) {
     let _ = DEAD_SEM1.give();
 }
 
+/// Worker loads were tuned in cycles at 12.5 MHz; scale them to this clock.
+const LOAD_SCALE: usize = (config::CPU_CLOCK_HZ / 100_000) as usize;
+
 extern "C" fn supervisor_task(_arg: usize) -> ! {
     let reload = (config::CPU_CLOCK_HZ / config::TICK_RATE_HZ) - 1;
     arch::init_systick(reload);
@@ -152,9 +155,9 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
 
     // Test 1: 50/30/20 CPU load across 3 tasks, shares within 2 points, sum == 100%
     LOAD_DONE.store(0, Ordering::Release);
-    let w50 = sched::create_task(STACK_W1.take(), load_worker, 124_000, 4);
-    let w30 = sched::create_task(STACK_W2.take(), load_worker, 74_000, 5);
-    let w20 = sched::create_task(STACK_W3.take(), load_worker, 49_000, 6);
+    let w50 = sched::create_task(STACK_W1.take(), load_worker, LOAD_SCALE * 124_000 / 125, 4);
+    let w30 = sched::create_task(STACK_W2.take(), load_worker, LOAD_SCALE * 74_000 / 125, 5);
+    let w20 = sched::create_task(STACK_W3.take(), load_worker, LOAD_SCALE * 49_000 / 125, 6);
     sched::sleep(2);
     sched::reset_cpu_stats();
     sched::sleep(400);
@@ -225,6 +228,10 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
     );
     println!("Test 2a (now_cycles across u32::MAX wrap): PASS");
 
+    // Test 2b needs an interrupt that can preempt SysTick. The LX106 has a single
+    // interrupt level, so that case cannot happen there.
+    #[cfg(target_arch = "arm")]
+    {
     // Test 2b: 1-cycle sweep with higher-priority IRQ (Timer0A prio 0x80 > SysTick 0xC0)
     // across the SysTick wrap window (after wrap, before on_systick counts the tick).
     IRQ_IN_WINDOW.store(0, Ordering::Release);
@@ -315,6 +322,7 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
         in_win,
         early_in_win
     );
+    }
 
     // Test 3: Mostly sleeping system shows idle near 100%
     sched::reset_cpu_stats();
