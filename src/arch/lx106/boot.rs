@@ -137,8 +137,26 @@ extern "C" fn lx106_boot() -> ! {
     // at CPU level (none are enabled in INTENABLE except the kernel's own).
     unsafe {
         WDT_CTL.write_volatile(WDT_CTL.read_volatile() & !1);
+        #[cfg(all(feature = "esp8266-160mhz", not(feature = "qemu-lx106")))]
+        clock_160mhz();
         super::context::init_interrupts();
         ferros_main()
+    }
+}
+
+/// Set the PLL to 80 MHz from the 26 MHz crystal, then double the CPU clock.
+#[cfg(all(feature = "esp8266-160mhz", not(feature = "qemu-lx106")))]
+unsafe fn clock_160mhz() {
+    type WriteReg = extern "C" fn(block: u32, host: u32, reg: u32, value: u32);
+    const ROM_I2C_WRITE_REG: usize = 0x4000_72D8;
+    const DPORT_CTL: *mut u32 = 0x3FF0_0014 as *mut u32;
+    // SAFETY: Documented boot ROM function and clock-doubler bit (same values as
+    // Espressif's SDK uses for a 26 MHz crystal).
+    unsafe {
+        let write: WriteReg = core::mem::transmute(ROM_I2C_WRITE_REG);
+        write(103, 4, 1, 0x88);
+        write(103, 4, 2, 0x91);
+        DPORT_CTL.write_volatile(DPORT_CTL.read_volatile() | 1);
     }
 }
 

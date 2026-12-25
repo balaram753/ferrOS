@@ -11,9 +11,12 @@ const INT_SOFT: u32 = 1 << 7;
 const FRAME_BYTES: usize = 80;
 
 struct State {
+    /// Read by tasks without masking, so always accessed as volatile.
     in_isr: bool,
     switch_pending: bool,
     irq0_pending: bool,
+    /// A deadline passed while it was being programmed; handle it now.
+    timer_due: bool,
     tick_on: bool,
     /// CCOUNT value at which the last processed tick was due.
     last_tick: u32,
@@ -26,14 +29,15 @@ struct State {
 }
 
 struct Shared(UnsafeCell<State>);
-// SAFETY: Single core. Only touched with interrupts masked or from the
-// (non-nesting) interrupt handler; see `with`.
+// SAFETY: Single core. Fields are only changed with interrupts masked or from
+// the interrupt handler, which cannot nest.
 unsafe impl Sync for Shared {}
 
 static STATE: Shared = Shared(UnsafeCell::new(State {
     in_isr: false,
     switch_pending: false,
     irq0_pending: false,
+    timer_due: false,
     tick_on: false,
     last_tick: 0,
     reload: 0,
@@ -42,6 +46,18 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
     timer0_cb: None,
     tick_hook: None,
 }));
+
+/// Volatile access to one field, without masking interrupts.
+macro_rules! field {
+    ($f:ident) => {
+        // SAFETY: Word or byte reads are atomic on this CPU.
+        unsafe { (&raw const (*STATE.0.get()).$f).read_volatile() }
+    };
+    ($f:ident = $v:expr) => {
+        // SAFETY: Word or byte writes are atomic on this CPU.
+        unsafe { (&raw mut (*STATE.0.get()).$f).write_volatile($v) }
+    };
+}
 
 /// Access the port state with interrupts masked. `f` must not call `with` again.
 #[inline]
@@ -67,33 +83,40 @@ fn soft_irq() {
     unsafe { asm!("wsr {0}, intset", "rsync", in(reg) INT_SOFT, options(nostack)) };
 }
 
-/// Mask interrupts. Bit 0 of the result is set if they were already masked;
-/// the rest holds the previous PS. An interrupt handler runs at level 1, which
-/// does not count as masked (matching PRIMASK on Cortex-M).
-#[inline]
+/// Mask interrupts and return the previous PS.
+#[inline(always)]
 pub fn irq_save_disable() -> u32 {
     let ps: u32;
     // SAFETY: Raises INTLEVEL to 15. `nomem` is omitted so memory accesses are
     // not moved across the start of the critical section.
     unsafe { asm!("rsil {0}, 15", out(reg) ps, options(nostack)) };
-    (ps << 1) | ((ps & 0xF) > 1) as u32
+    ps
+}
+
+#[inline(always)]
+pub fn irq_restore(prev: u32) {
+    // SAFETY: Restores the PS value saved by the matching `irq_save_disable`.
+    unsafe { asm!("wsr {0}, ps", "rsync", in(reg) prev, options(nostack)) };
+}
+
+/// Whether interrupts were masked in a saved PS. An interrupt handler runs at
+/// level 1, which does not count (matching PRIMASK on Cortex-M).
+#[inline(always)]
+pub fn ps_masked(ps: u32) -> bool {
+    ps & 0xF > 1
 }
 
 #[inline]
-pub fn irq_restore(prev: u32) {
-    // SAFETY: Restores the PS value saved by the matching `irq_save_disable`.
-    unsafe { asm!("wsr {0}, ps", "rsync", in(reg) prev >> 1, options(nostack)) };
-}
-
 pub fn is_masked() -> bool {
     let ps: u32;
     // SAFETY: Reading PS has no side effects.
     unsafe { asm!("rsr {0}, ps", out(reg) ps, options(nomem, nostack)) };
-    ps & 0xF > 1
+    ps_masked(ps)
 }
 
+#[inline(always)]
 pub fn in_isr() -> bool {
-    with(|s| s.in_isr)
+    field!(in_isr)
 }
 
 #[inline]
@@ -125,19 +148,23 @@ pub unsafe fn init_interrupts() {
     }
 }
 
+#[inline(always)]
 pub fn pend_context_switch() {
-    with(|s| s.switch_pending = true);
-    soft_irq();
+    field!(switch_pending = true);
+    // The handler checks the flag on its way out.
+    if !field!(in_isr) {
+        soft_irq();
+    }
 }
 
 /// Wait until a requested switch has happened. The interrupt can arrive a few
 /// instructions late, so poll the flag. Returns at once if it cannot run yet.
-#[inline]
+#[inline(always)]
 pub fn sync_barrier() {
-    if is_masked() {
+    if is_masked() || field!(in_isr) {
         return;
     }
-    while with(|s| s.switch_pending && !s.in_isr) {}
+    while field!(switch_pending) {}
 }
 
 /// Build the first register frame of a task. See `boot.rs` for the layout.
@@ -200,8 +227,49 @@ fn arm_next(s: &State) -> bool {
 }
 
 fn rearm() {
-    if with(|s| !arm_next(s)) {
+    if with(|s| {
+        s.timer_due = !arm_next(s);
+        s.timer_due
+    }) {
         soft_irq();
+    }
+}
+
+/// Run overdue ticks and the one-shot timer, then program the next deadline.
+fn timer_interrupt(st: *mut State) {
+    // SAFETY (whole function): Runs in the interrupt handler, which cannot nest.
+    // Callbacks may change the state, so it is accessed through the raw pointer.
+    unsafe {
+        loop {
+            (*st).timer_due = false;
+            // Critical sections can last several ticks, so catch up.
+            while (*st).tick_on && ccount().wrapping_sub((*st).last_tick) > (*st).reload {
+                (*st).last_tick = (*st).last_tick.wrapping_add((*st).reload + 1);
+                if let Some(f) = (*st).tick_hook {
+                    f();
+                }
+                crate::kernel::sched::on_systick();
+            }
+            super::uart::drain();
+            if let Some(d) = (*st).timer0_deadline
+                && d.wrapping_sub(ccount()) as i32 <= 0
+            {
+                (*st).timer0_deadline = None;
+                if let Some(f) = (*st).timer0_cb {
+                    f();
+                }
+            }
+            if (*st).timer0_deadline.is_none() && (*st).tick_on {
+                // Usual case: only the tick is active.
+                let next = (*st).last_tick.wrapping_add((*st).reload + 1);
+                asm!("wsr {0}, ccompare0", "rsync", in(reg) next, options(nostack));
+                if next.wrapping_sub(ccount()) as i32 > 0 {
+                    break;
+                }
+            } else if arm_next(&*st) {
+                break;
+            }
+        }
     }
 }
 
@@ -212,51 +280,34 @@ extern "C" fn lx106_exception(sp: u32, cause: u32) -> u32 {
     if cause != 4 {
         super::boot::report_fault(sp, cause);
     }
-    with(|s| s.in_isr = true);
-    loop {
-        // SAFETY: Acknowledge the software interrupt before looking for work,
-        // so a request made after this point raises it again.
-        unsafe { asm!("wsr {0}, intclear", "rsync", in(reg) INT_SOFT, options(nostack)) };
-
-        // Printing masks interrupts and can last several ticks, so catch up.
-        while with(|s| {
-            let due = s.tick_on && ccount().wrapping_sub(s.last_tick) > s.reload;
-            if due {
-                s.last_tick = s.last_tick.wrapping_add(s.reload + 1);
-            }
-            due
-        }) {
-            if let Some(f) = with(|s| s.tick_hook) {
+    let pending: u32;
+    let st = STATE.0.get();
+    // SAFETY: Interrupts cannot nest here, so the state needs no masking. The
+    // software interrupt is acknowledged before looking at the flags, so a
+    // request made after this point raises it again.
+    unsafe {
+        asm!("rsr {p}, interrupt", "wsr {s}, intclear", p = out(reg) pending,
+            s = in(reg) INT_SOFT, options(nostack));
+        (*st).in_isr = true;
+        if pending & INT_TIMER != 0 || (*st).timer_due {
+            timer_interrupt(st);
+        }
+        if (*st).irq0_pending {
+            (*st).irq0_pending = false;
+            if let Some(f) = (*st).irq0_cb {
                 f();
             }
-            crate::kernel::sched::on_systick();
         }
-        let timer = with(|s| match s.timer0_deadline {
-            Some(d) if (d.wrapping_sub(ccount()) as i32) <= 0 => {
-                s.timer0_deadline = None;
-                s.timer0_cb
+        let mut next = sp;
+        if (*st).switch_pending {
+            (*st).switch_pending = false;
+            if crate::kernel::sched::is_started() {
+                next = crate::kernel::sched::context_switch(sp);
             }
-            _ => None,
-        });
-        if let Some(f) = timer {
-            f();
         }
-        let irq0 = with(|s| if core::mem::take(&mut s.irq0_pending) { s.irq0_cb } else { None });
-        if let Some(f) = irq0 {
-            f();
-        }
-        if with(|s| !s.irq0_pending && arm_next(s)) {
-            break;
-        }
+        (*st).in_isr = false;
+        next
     }
-    let switch = with(|s| core::mem::take(&mut s.switch_pending));
-    let next = if switch && crate::kernel::sched::is_started() {
-        crate::kernel::sched::context_switch(sp)
-    } else {
-        sp
-    };
-    with(|s| s.in_isr = false);
-    next
 }
 
 pub fn init_systick(reload: u32) {
@@ -273,11 +324,11 @@ pub fn stop_systick() {
 }
 
 pub fn systick_enabled() -> bool {
-    with(|s| s.tick_on)
+    field!(tick_on)
 }
 
 pub fn systick_rvr() -> u32 {
-    with(|s| s.reload)
+    field!(reload)
 }
 
 /// A tick is due but has not been processed yet.
@@ -308,10 +359,10 @@ pub fn register_irq0(cb: fn()) {
 }
 
 pub fn pend_irq0() {
-    with(|s| s.irq0_pending = true);
+    field!(irq0_pending = true);
     soft_irq();
     if !is_masked() {
-        while with(|s| s.irq0_pending && !s.in_isr) {}
+        while field!(irq0_pending) && !field!(in_isr) {}
     }
 }
 

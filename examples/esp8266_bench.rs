@@ -6,11 +6,29 @@
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 #![cfg(target_arch = "xtensa")]
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use ferros::arch;
 use ferros::kernel::sched;
 use ferros::kernel::sync::{EventFlags, Mutex, Queue, Semaphore, WaitMode};
 use ferros::kernel::task::StaticStack;
+
+/// A volatile word, matching the `volatile uint32_t` globals of the C version.
+struct Word(core::cell::UnsafeCell<u32>);
+// SAFETY: Word access is atomic on this CPU and each counter has one writer.
+unsafe impl Sync for Word {}
+struct Relaxed;
+impl Word {
+    const fn new(v: u32) -> Self {
+        Self(core::cell::UnsafeCell::new(v))
+    }
+    #[inline(always)]
+    fn load(&self, _: Relaxed) -> u32 {
+        unsafe { self.0.get().read_volatile() }
+    }
+    #[inline(always)]
+    fn store(&self, v: u32, _: Relaxed) {
+        unsafe { self.0.get().write_volatile(v) }
+    }
+}
 
 const N: u32 = 1000;
 const MAIN: u8 = 10;
@@ -26,9 +44,9 @@ static M: Mutex<u32> = Mutex::new(0);
 static QU: Queue<u32, 8> = Queue::new();
 static QH: Queue<u32, 8> = Queue::new();
 static EV: EventFlags = EventFlags::new();
-static CNT: AtomicU32 = AtomicU32::new(0);
-static T0: AtomicU32 = AtomicU32::new(0);
-static SUM: AtomicU32 = AtomicU32::new(0);
+static CNT: Word = Word::new(0);
+static T0: Word = Word::new(0);
+static SUM: Word = Word::new(0);
 
 use arch::lx106::context::ccount as cc;
 const TICK: u32 = ferros::config::CPU_CLOCK_HZ / ferros::config::TICK_RATE_HZ;
@@ -166,14 +184,14 @@ struct Pool(core::cell::UnsafeCell<[[u8; FLEN]; 8]>);
 // SAFETY: A slot is written before its number is queued and read after.
 unsafe impl Sync for Pool {}
 static POOL: Pool = Pool(core::cell::UnsafeCell::new([[0; FLEN]; 8]));
-static STAMP: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static STAMP: [Word; 8] = [const { Word::new(0) }; 8];
 static FQ: Queue<u32, 8> = Queue::new();
 static SD: Semaphore = Semaphore::new(0, 1);
-static SCAN_MODE: AtomicU32 = AtomicU32::new(0);
-static SCAN_N: AtomicU32 = AtomicU32::new(0);
-static DROPPED: AtomicU32 = AtomicU32::new(0);
-static WAKE_SUM: AtomicU32 = AtomicU32::new(0);
-static WAKE_MAX: AtomicU32 = AtomicU32::new(0);
+static SCAN_MODE: Word = Word::new(0);
+static SCAN_N: Word = Word::new(0);
+static DROPPED: Word = Word::new(0);
+static WAKE_SUM: Word = Word::new(0);
+static WAKE_MAX: Word = Word::new(0);
 
 fn make_beacon(f: &mut [u8; FLEN], n: u32) {
     let ap = (n * 7) % APS;

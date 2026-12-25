@@ -1,7 +1,7 @@
 //! Fixed-priority preemptive scheduler with 32 levels (0 = highest, 31 = idle)
 //! and round-robin time slicing between equal priorities.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arch;
 use crate::config;
@@ -118,24 +118,51 @@ impl Tcb {
     }
 }
 
+/// Fields used on every switch come first, so they are reachable with the short
+/// load offsets of small CPUs.
+#[repr(C)]
 pub(crate) struct Scheduler {
-    tasks: [Tcb; config::MAX_TASKS],
-    ready: ReadyLists<{ config::MAX_TASKS }, { config::MAX_PRIORITIES }>,
-    delay: DelayList<{ config::MAX_TASKS }>,
-    tick_count: u32,
-    tick_count_64: u64,
-    count: usize,
     current: usize,
-    idle_id: usize,
+    ready: ReadyLists<{ config::MAX_TASKS }, { config::MAX_PRIORITIES }>,
     yield_or_slice_expired: bool,
+    deadlock_reported: bool,
+    latched_wrap: bool,
     total_switches: u32,
+    tick_count: u32,
+    count: usize,
+    idle_id: usize,
     exited_count: u32,
+    tick_count_64: u64,
     last_switch_cycles: u64,
     stats_reset_cycles: u64,
     last_cycles: u64,
-    latched_wrap: bool,
-    deadlock_reported: bool,
+    /// CCOUNT when `last_cycles` was updated, and at the last switch.
+    #[cfg(target_arch = "xtensa")]
+    last_ccount: u32,
+    #[cfg(target_arch = "xtensa")]
+    switch_ccount: u32,
+    delay: DelayList<{ config::MAX_TASKS }>,
+    tasks: [Tcb; config::MAX_TASKS],
     last_deadlock: DeadlockReport,
+}
+
+/// Charge the time since the last switch to the running task.
+#[inline(always)]
+fn charge_current(s: &mut Scheduler) {
+    let cur = s.current;
+    #[cfg(target_arch = "xtensa")]
+    {
+        // 32-bit arithmetic is enough: a slice ends every few ticks.
+        let c = arch::lx106::context::ccount();
+        s.tasks[cur].run_cycles += c.wrapping_sub(s.switch_ccount) as u64;
+        s.switch_ccount = c;
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    {
+        let now = now_cycles_in_crit(s);
+        s.tasks[cur].run_cycles += now.saturating_sub(s.last_switch_cycles);
+        s.last_switch_cycles = now;
+    }
 }
 
 impl Scheduler {
@@ -155,6 +182,10 @@ impl Scheduler {
             last_switch_cycles: 0,
             stats_reset_cycles: 0,
             last_cycles: 0,
+            #[cfg(target_arch = "xtensa")]
+            last_ccount: 0,
+            #[cfg(target_arch = "xtensa")]
+            switch_ccount: 0,
             latched_wrap: false,
             deadlock_reported: false,
             last_deadlock: DeadlockReport::empty(),
@@ -163,18 +194,31 @@ impl Scheduler {
 }
 
 static SCHED: SyncCell<Scheduler> = SyncCell::new(Scheduler::new());
-static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
+static SCHEDULER_STARTED: SyncCell<bool> = SyncCell::new(false);
 static IDLE_STACK: StaticStack<1024> = StaticStack::new();
 static IDLE_ITERATIONS: AtomicU32 = AtomicU32::new(0);
 
 /// Return true once `SVC` has launched the first task.
 pub fn is_started() -> bool {
-    SCHEDULER_STARTED.load(Ordering::Acquire)
+    // SAFETY: A byte read is atomic. The flag is set once, before any task runs.
+    unsafe { SCHEDULER_STARTED.as_ptr().read_volatile() }
+}
+
+/// Extend the 32-bit cycle counter to 64 bits. `on_systick` calls this often
+/// enough that the counter cannot wrap unnoticed (every 26 s at 160 MHz).
+#[cfg(target_arch = "xtensa")]
+#[inline]
+fn now_cycles_in_crit(s: &mut Scheduler) -> u64 {
+    let c = arch::lx106::context::ccount();
+    s.last_cycles += c.wrapping_sub(s.last_ccount) as u64;
+    s.last_ccount = c;
+    s.last_cycles
 }
 
 /// Read monotonic 64-bit cycle timestamp from `tick_count` + `SYST_CVR`,
 /// accounting for a pending SysTick wrap (`SCB.ICSR.PENDSTSET`) when
 /// interrupts are masked.
+#[cfg(not(target_arch = "xtensa"))]
 #[inline]
 fn now_cycles_in_crit(s: &mut Scheduler) -> u64 {
     // Read SYST_CSR once so checking ENABLE does not clear COUNTFLAG.
@@ -230,8 +274,13 @@ pub(crate) fn pick_first_task_from_svc() -> u32 {
         let now = now_cycles_in_crit(s);
         s.last_switch_cycles = now;
         s.stats_reset_cycles = now;
+        #[cfg(target_arch = "xtensa")]
+        {
+            s.switch_ccount = s.last_ccount;
+        }
         arch::set_task_stack_guard(s.tasks[first].stack_base);
-        SCHEDULER_STARTED.store(true, Ordering::Release);
+        // SAFETY: Protected by `CritSec`.
+        unsafe { SCHEDULER_STARTED.as_ptr().write_volatile(true) };
         s.tasks[first].sp
     })
 }
@@ -686,10 +735,7 @@ pub extern "C" fn context_switch(outgoing_sp: u32) -> u32 {
             report_stack_overflow(&s.tasks[cur], cur, outgoing_sp, canary);
         }
 
-        let now = now_cycles_in_crit(s);
-        let delta = now.saturating_sub(s.last_switch_cycles);
-        s.tasks[cur].run_cycles += delta;
-        s.last_switch_cycles = now;
+        charge_current(s);
 
         if s.tasks[cur].state == TaskState::Running {
             s.tasks[cur].state = TaskState::Ready;
@@ -822,12 +868,16 @@ pub(crate) fn assert_can_block() {
         !arch::is_primask_set(),
         "cannot block/sleep inside a critical section"
     );
-    let (is_idle, in_cb) = crit::with_crit(|cs| {
-        // SAFETY: Protected by `CritSec`.
-        let s = unsafe { SCHED.get_mut(cs) };
-        let t = &s.tasks[s.current];
-        (t.is_idle, t.in_timer_callback)
-    });
+    // SAFETY: Only the running task changes these two flags of its own TCB, and
+    // `current` always names the running task when it is executing, so no
+    // critical section is needed.
+    let (is_idle, in_cb) = unsafe {
+        let s = SCHED.as_ptr();
+        let cur = (&raw const (*s).current).read_volatile();
+        let tasks = &raw const (*s).tasks;
+        let t = (tasks as *const Tcb).add(cur);
+        ((*t).is_idle, (*t).in_timer_callback)
+    };
     assert!(!in_cb, "cannot block inside a timer callback");
     assert!(!is_idle, "idle task cannot block/sleep");
 }
@@ -973,7 +1023,10 @@ pub fn set_tick_count(val: u32) {
         s.tick_count = val;
         s.tick_count_64 = (s.tick_count_64 & !0xFFFF_FFFF) | (val as u64);
         s.latched_wrap = false;
-        s.last_cycles = 0;
+        #[cfg(not(target_arch = "xtensa"))]
+        {
+            s.last_cycles = 0;
+        }
         let _ = arch::systick_status();
     });
 }
@@ -992,6 +1045,10 @@ pub fn on_systick() {
         s.latched_wrap = false;
         let _ = arch::systick_status();
         let now = s.tick_count;
+        #[cfg(target_arch = "xtensa")]
+        if now & 0x3FF == 0 {
+            now_cycles_in_crit(s);
+        }
 
         while let Some(id) = s.delay.pop_due(now) {
             let _ = wake_task_locked(s, id as usize, WakeReason::Timeout);
@@ -1001,7 +1058,14 @@ pub fn on_systick() {
         if s.tasks[cur].slice_remaining > 0 {
             s.tasks[cur].slice_remaining -= 1;
         }
-        if s.tasks[cur].slice_remaining == 0 {
+        if s.tasks[cur].slice_remaining == 0
+            && s.tasks[cur].state == TaskState::Running
+            && s.ready.highest_ready().is_none_or(|hp| hp > s.tasks[cur].prio)
+        {
+            // Nobody to share the CPU with: start a new slice, skip the switch.
+            s.tasks[cur].slice_remaining = config::TIME_SLICE_TICKS;
+            charge_current(s);
+        } else if s.tasks[cur].slice_remaining == 0 {
             s.yield_or_slice_expired = true;
             arch::pend_context_switch();
         } else if s
@@ -1182,6 +1246,10 @@ pub fn reset_cpu_stats() {
         }
         s.last_switch_cycles = now;
         s.stats_reset_cycles = now;
+        #[cfg(target_arch = "xtensa")]
+        {
+            s.switch_ccount = s.last_ccount;
+        }
     });
 }
 
@@ -1195,7 +1263,16 @@ pub fn stats_snapshot(out: &mut [TaskStat; config::MAX_TASKS]) -> usize {
         let now = now_cycles_in_crit(s);
         let total = if is_started() {
             let cur = s.current;
-            s.tasks[cur].run_cycles += now.saturating_sub(s.last_switch_cycles);
+            #[cfg(target_arch = "xtensa")]
+            {
+                let elapsed = s.last_ccount.wrapping_sub(s.switch_ccount);
+                s.tasks[cur].run_cycles += elapsed as u64;
+                s.switch_ccount = s.last_ccount;
+            }
+            #[cfg(not(target_arch = "xtensa"))]
+            {
+                s.tasks[cur].run_cycles += now.saturating_sub(s.last_switch_cycles);
+            }
             s.last_switch_cycles = now;
             now.saturating_sub(s.stats_reset_cycles)
         } else {

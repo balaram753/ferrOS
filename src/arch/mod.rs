@@ -36,6 +36,7 @@ pub fn uart_putc(byte: u8) {
 pub fn exit_qemu(success: bool) -> ! {
     #[cfg(target_arch = "xtensa")]
     {
+        lx106::uart::flush();
         #[cfg(feature = "qemu-lx106")]
         // SAFETY: QEMU simcall 1: exit(code).
         unsafe {
@@ -95,6 +96,19 @@ pub fn irq_save_disable() -> u32 {
     #[cfg(not(any(target_arch = "arm", target_arch = "xtensa")))]
     {
         0
+    }
+}
+
+/// Whether interrupts were already masked when `prev` was saved.
+#[inline]
+pub fn was_masked(prev: u32) -> bool {
+    #[cfg(target_arch = "xtensa")]
+    {
+        lx106::context::ps_masked(prev)
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    {
+        prev & 1 != 0
     }
 }
 

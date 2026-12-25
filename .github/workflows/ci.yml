@@ -1,0 +1,25 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-xtensa-lx106 esptool
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup toolchain install stable --profile minimal --target thumbv7m-none-eabi
+      - name: Host unit tests
+        run: cargo +stable test --lib --target x86_64-unknown-linux-gnu
+      - name: Cortex-M3 stage tests in QEMU
+        run: |
+          for s in 1 2 3 4 5a 5b 6 7; do
+            cargo +stable build --release --features test-stage$s --bin ferros
+            timeout 60 qemu-system-arm -M lm3s6965evb -cpu cortex-m3 -nographic \
+              -semihosting-config enable=on,target=native -icount shift=5,sleep=off \
+              -kernel target/thumbv7m-none-eabi/release/ferros
+          done
+      - name: ESP8266 build
+        run: esp8266/build.sh

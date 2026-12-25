@@ -1,8 +1,8 @@
 /* ESP8266 image that runs entirely from RAM. The boot ROM loads .text and .data. */
 MEMORY
 {
-    /* 32 KiB IRAM + 16 KiB flash-cache RAM, free because the cache is never enabled. */
-    IRAM (rx)  : ORIGIN = 0x40100000, LENGTH = 48K
+    /* The 16 KiB after this belong to the flash cache, so they are not used. */
+    IRAM (rx)  : ORIGIN = 0x40100000, LENGTH = 32K
     /* 80 KiB of user DRAM. The boot ROM uses the 16 KiB above it. */
     DRAM (rwx) : ORIGIN = 0x3FFE8000, LENGTH = 80K
 }

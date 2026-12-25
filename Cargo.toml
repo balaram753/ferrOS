@@ -16,6 +16,8 @@ test-stage6 = []
 test-stage7 = []
 test-stage8 = []
 deadlock-panic = []
+# Run the ESP8266 at 160 MHz instead of the 52 MHz boot clock
+esp8266-160mhz = []
 # ESP8266 build that also prints through QEMU (-cpu lx106 -semihosting)
 qemu-lx106 = []
 test-mpu-recursion = []

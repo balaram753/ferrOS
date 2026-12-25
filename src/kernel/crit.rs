@@ -24,7 +24,7 @@ impl CritSec {
     /// Return `true` if interrupts were already masked before entering this `CritSec`.
     #[inline]
     pub fn was_masked(&self) -> bool {
-        (self.prev_primask & 1) != 0
+        arch::was_masked(self.prev_primask)
     }
 }
 

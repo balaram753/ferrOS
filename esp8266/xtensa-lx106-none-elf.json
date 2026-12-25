@@ -12,5 +12,6 @@
   "relocation-model": "static",
   "target-pointer-width": 32,
   "vendor": "espressif",
-  "executables": true
+  "executables": true,
+  "features": "+nsa"
 }

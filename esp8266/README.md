@@ -30,16 +30,17 @@ This replaces the firmware on the board. Upload any Arduino sketch to go back.
 
 - No MPU: a stack overflow is found at the next context switch, not at once.
 - One interrupt level: interrupts do not nest.
-- `print!` masks interrupts. At 115200 baud a long line holds them off for
-  several ticks once the 128-byte UART FIFO is full. The tick handler catches up,
-  so time is not lost, but tasks can run late.
+- Printing goes through a 1 KiB buffer that the tick interrupt empties. Once it
+  is full, or before the tick starts, printing waits with interrupts masked.
 - Atomics are implemented by masking interrupts.
-- The CPU runs at 52 MHz, which assumes a 26 MHz crystal.
+- Code must fit in 32 KiB of IRAM. The linker stops the build if it does not.
+- The CPU runs at the 52 MHz boot clock, which assumes a 26 MHz crystal. The
+  `esp8266-160mhz` feature switches to 160 MHz.
 
 ## Tests
 
 Build with `--features qemu-lx106,test-stageN` and run in
-`qemu-system-xtensa -M sim -cpu lx106 -semihosting -icount shift=7,sleep=off`.
+`qemu-system-xtensa -M sim -cpu lx106 -semihosting -icount shift=5,sleep=off`.
 QEMU resets to ROM, so also pass `-device loader,addr=ENTRY,cpu-num=0` with the
 ELF entry address. Stages 1 to 6 and 8 pass, apart from Stage 8 test 2b, which
 needs nested interrupts and is skipped. Stage 7 tests the MPU and does not apply.
