@@ -26,5 +26,12 @@ library made for its own SDKs.
     FREERTOS_SRC=/path/to/FreeRTOS-Kernel benchmarks/esp8266/build.sh OUTDIR
     esp8266/build.sh esp8266_bench
 
-`compare.py` flashes the four images to a NodeMCU and prints the table. It
-expects them as `bench-*.bin` files next to it.
+Turn each ELF file into an image with `esptool elf2image`, as `esp8266/build.sh`
+does. `compare.py` flashes the images to a NodeMCU and prints the table. It looks
+for these files next to it and skips missing ones:
+
+- `bench-freertos.bin` and `bench-freertos-checks.bin`
+- `bench-ferros.bin`
+- `bench-ferros-before.bin`: ferrOS before the speed work, for comparison
+
+`results.txt` holds the reference run.

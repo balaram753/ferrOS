@@ -42,5 +42,6 @@ This replaces the firmware on the board. Upload any Arduino sketch to go back.
 Build with `--features qemu-lx106,test-stageN` and run in
 `qemu-system-xtensa -M sim -cpu lx106 -semihosting -icount shift=5,sleep=off`.
 QEMU resets to ROM, so also pass `-device loader,addr=ENTRY,cpu-num=0` with the
-ELF entry address. Stages 1 to 6 and 8 pass, apart from Stage 8 test 2b, which
+ELF entry address. Some test builds exceed 32 KiB, so also link
+with `-Wl,--defsym=__iram_size=0x10000`. Stages 1 to 6 and 8 pass, apart from Stage 8 test 2b, which
 needs nested interrupts and is skipped. Stage 7 tests the MPU and does not apply.

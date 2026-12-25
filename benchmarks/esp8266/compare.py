@@ -77,6 +77,9 @@ def parse(text):
 def main():
     logs, results = [], {}
     for name, file in IMAGES:
+        if not (HERE / file).exists():
+            print(f"{name}: skipped, {file} not found")
+            continue
         print(f"{name}: flashing...", end=" ", flush=True)
         flash(file)
         print("measuring...", end=" ", flush=True)

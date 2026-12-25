@@ -1,0 +1,25 @@
+NodeMCU (ESP8266EX, 52 MHz), 2026-12-26. Median of 3 runs; FreeRTOS has 2,
+because one of its runs did not complete.
+
+CPU cycles per operation (lower is better)
+
+                                 FreeRTOS  FreeRTOS+checks    ferrOS before       ferrOS now
+Task switch                           267              401              950              464
+Semaphore give + take                 158              216              189              140
+Mutex lock + unlock                   213              287              315              268
+Queue send + receive                  228              278              397              283
+Semaphore ping-pong                  1389             1817             2444             1352
+Queue to waiting task                1307             1672             2486             1422
+Event wakes a task                   1122             1477             2319             1298
+Resume + suspend                      745             1037             1968              992
+Contended mutex                      2868             3718             5486             3321
+Interrupt to task                     339              507             1315              560
+Tick interrupt                        344              347              832              472
+Scan: one frame                      2439             2870             4300             2373
+Scan: wake-up delay                   438              591             1607              613
+
+Scan: worst wake-up                   713              863             2155              982
+Scan: networks found                   24               24               24               24
+Scan: frames dropped                    0                0                0                0
+
+The scan uses generated frames, not the radio.

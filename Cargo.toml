@@ -16,6 +16,8 @@ test-stage6 = []
 test-stage7 = []
 test-stage8 = []
 deadlock-panic = []
+# Builds the examples that only work on the ESP8266
+esp8266 = []
 # Run the ESP8266 at 160 MHz instead of the 52 MHz boot clock
 esp8266-160mhz = []
 # ESP8266 build that also prints through QEMU (-cpu lx106 -semihosting)
@@ -51,6 +53,14 @@ path = "src/lib.rs"
 name = "ferros"
 path = "src/main.rs"
 test = false
+
+[[example]]
+name = "esp8266_bench"
+required-features = ["esp8266"]
+
+[[example]]
+name = "esp8266_demo"
+required-features = ["esp8266"]
 
 [profile.dev]
 opt-level = 1

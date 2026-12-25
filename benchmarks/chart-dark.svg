@@ -23,33 +23,33 @@
 <text x="198" y="169.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Task switch</text>
 <path d="M210 146.5h81.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-81.5z" fill="#e76624"/>
 <path d="M210 159.5h186.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-186.5z" fill="#00a888"/>
-<path d="M210 172.5h290.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-290.0z" fill="#338ced"/>
-<text x="511" y="182.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">196</text>
+<path d="M210 172.5h285.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-285.5z" fill="#338ced"/>
+<text x="506.5" y="182.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">193</text>
 <text x="198" y="223.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Semaphore give + take</text>
 <path d="M210 200.5h113.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-113.0z" fill="#e76624"/>
 <path d="M210 213.5h192.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-192.5z" fill="#00a888"/>
-<path d="M210 226.5h104.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-104.0z" fill="#338ced"/>
-<text x="325" y="236.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">72</text>
+<path d="M210 226.5h93.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-93.5z" fill="#338ced"/>
+<text x="314.5" y="236.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">65</text>
 <text x="198" y="277.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Mutex lock + unlock</text>
 <path d="M210 254.5h147.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-147.5z" fill="#e76624"/>
 <path d="M210 267.5h234.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-234.5z" fill="#00a888"/>
-<path d="M210 280.5h200.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-200.0z" fill="#338ced"/>
-<text x="421" y="290.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">136</text>
+<path d="M210 280.5h186.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-186.5z" fill="#338ced"/>
+<text x="407.5" y="290.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">127</text>
 <text x="198" y="331.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Queue send + receive</text>
 <path d="M210 308.5h198.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-198.5z" fill="#e76624"/>
 <path d="M210 321.5h278.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-278.0z" fill="#00a888"/>
-<path d="M210 334.5h228.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-228.5z" fill="#338ced"/>
-<text x="449.5" y="344.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">155</text>
+<path d="M210 334.5h201.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-201.5z" fill="#338ced"/>
+<text x="422.5" y="344.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">137</text>
 <text x="198" y="385.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Interrupt to task</text>
 <path d="M210 362.5h255.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-255.5z" fill="#e76624"/>
 <path d="M210 375.5h419.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-419.0z" fill="#00a888"/>
-<path d="M210 388.5h468.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-468.5z" fill="#338ced"/>
-<text x="689.5" y="398.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">315</text>
+<path d="M210 388.5h461.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-461.0z" fill="#338ced"/>
+<text x="682" y="398.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">310</text>
 <text x="198" y="439.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Tick interrupt</text>
 <path d="M210 416.5h74.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-74.0z" fill="#e76624"/>
 <path d="M210 429.5h74.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-74.0z" fill="#00a888"/>
-<path d="M210 442.5h120.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-120.5z" fill="#338ced"/>
-<text x="341.5" y="452.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">83</text>
+<path d="M210 442.5h99.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-99.5z" fill="#338ced"/>
+<text x="320.5" y="452.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">69</text>
 <text x="24" y="520" font-size="14" fill="#efefef" text-anchor="start" font-weight="600">Longer operations</text>
 <line x1="210" x2="210" y1="534" y2="804" stroke="#4a515c"/>
 <text x="210" y="821" font-size="12" fill="#9c9c9c" text-anchor="middle" font-weight="400">0</text>
@@ -64,26 +64,26 @@
 <text x="198" y="565.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Resume + suspend</text>
 <path d="M210 542.5h73.7a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-73.7z" fill="#e76624"/>
 <path d="M210 555.5h131.9a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-131.9z" fill="#00a888"/>
-<path d="M210 568.5h124.4a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-124.4z" fill="#338ced"/>
-<text x="345.4" y="578.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">428</text>
+<path d="M210 568.5h122.9a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-122.9z" fill="#338ced"/>
+<text x="343.9" y="578.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">423</text>
 <text x="198" y="619.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Event flag wakes a task</text>
 <path d="M210 596.5h114.8a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-114.8z" fill="#e76624"/>
 <path d="M210 609.5h174.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-174.5z" fill="#00a888"/>
-<path d="M210 622.5h176.9a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-176.9z" fill="#338ced"/>
-<text x="397.9" y="632.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">603</text>
+<path d="M210 622.5h171.8a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-171.8z" fill="#338ced"/>
+<text x="392.8" y="632.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">586</text>
 <text x="198" y="673.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Semaphore ping-pong</text>
 <path d="M210 650.5h168.2a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-168.2z" fill="#e76624"/>
 <path d="M210 663.5h277.1a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-277.1z" fill="#00a888"/>
-<path d="M210 676.5h183.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-183.5z" fill="#338ced"/>
-<text x="404.5" y="686.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">625</text>
+<path d="M210 676.5h174.8a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-174.8z" fill="#338ced"/>
+<text x="395.8" y="686.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">596</text>
 <text x="198" y="727.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Queue to a waiting task</text>
 <path d="M210 704.5h162.8a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-162.8z" fill="#e76624"/>
 <path d="M210 717.5h253.7a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-253.7z" fill="#00a888"/>
-<path d="M210 730.5h191.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-191.0z" fill="#338ced"/>
-<text x="412" y="740.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">650</text>
+<path d="M210 730.5h183.2a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-183.2z" fill="#338ced"/>
+<text x="404.2" y="740.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">624</text>
 <text x="198" y="781.5" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">Mutex with a waiting task</text>
 <path d="M210 758.5h363.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-363.5z" fill="#e76624"/>
 <path d="M210 771.5h574.1a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-574.1z" fill="#00a888"/>
-<path d="M210 784.5h457.1a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-457.1z" fill="#338ced"/>
-<text x="678.1" y="794.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">1,537</text>
+<path d="M210 784.5h444.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-444.5z" fill="#338ced"/>
+<text x="665.5" y="794.5" font-size="12" fill="#efefef" text-anchor="start" font-weight="600">1,495</text>
 </svg>

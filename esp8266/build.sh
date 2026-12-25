@@ -8,7 +8,7 @@ example="${1:-esp8266_demo}"
 target_dir="${CARGO_TARGET_DIR:-target}"
 
 CARGO_ENCODED_RUSTFLAGS=$'-Clink-arg=-Tesp8266/link.ld\x1f-Clink-arg=-nostdlib\x1f-Clink-arg=-nostartfiles\x1f-Clink-arg=-Wl,--gc-sections' \
-cargo +nightly build --release --example "$example" --features "${FEATURES:-}" \
+cargo +nightly build --release --example "$example" --features "esp8266,${FEATURES:-}" \
     --target esp8266/xtensa-lx106-none-elf.json -Zjson-target-spec \
     -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem
 

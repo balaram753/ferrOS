@@ -312,10 +312,31 @@ fn create_task_internal<const N: usize>(
     is_idle: bool,
     suspended: bool,
 ) -> usize {
-    assert!(
-        N >= config::MPU_GUARD_SIZE + 128,
-        "stack too small for guard + initial frame"
-    );
+    const {
+        assert!(
+            N >= config::MPU_GUARD_SIZE + 128,
+            "stack too small for guard + initial frame"
+        )
+    };
+    let base = stack.data.as_mut_ptr() as usize;
+    // SAFETY: `stack` is uniquely owned for the life of the program.
+    unsafe { create_task_on(base, N, entry, arg, prio, is_idle, suspended) }
+}
+
+/// Shared body of the `create_*` functions, compiled once for all stack sizes.
+///
+/// # Safety
+/// `base..base + size` must be a stack that nothing else uses, forever.
+#[inline(never)]
+unsafe fn create_task_on(
+    base: usize,
+    size: usize,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    prio: u8,
+    is_idle: bool,
+    suspended: bool,
+) -> usize {
     assert!((prio as usize) < config::MAX_PRIORITIES, "invalid priority");
     if !is_idle {
         assert!(
@@ -324,13 +345,11 @@ fn create_task_internal<const N: usize>(
         );
     }
 
-    let base = stack.data.as_mut_ptr() as usize;
     assert!(base & 0x1F == 0, "task stack base must be 32-byte aligned");
-    let top = (base + N) & !7;
+    let top = (base + size) & !7;
     let canary_addr = (base + config::MPU_GUARD_SIZE + 3) & !3;
 
-    // SAFETY: `stack` is uniquely owned (`&'static mut`) and `canary_addr..top`
-    // lies inside `stack.data`.
+    // SAFETY: The caller owns the stack and `canary_addr..top` lies inside it.
     unsafe {
         let mut p = (canary_addr + 4) as *mut u32;
         let end = top as *mut u32;
