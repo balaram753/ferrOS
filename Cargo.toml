@@ -16,6 +16,8 @@ test-stage6 = []
 test-stage7 = []
 test-stage8 = []
 deadlock-panic = []
+# ESP8266 build that also prints through QEMU (-cpu lx106 -semihosting)
+qemu-lx106 = []
 test-mpu-recursion = []
 test-mpu-auto = []
 test-mpu-mstkerr = []

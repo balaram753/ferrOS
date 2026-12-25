@@ -253,16 +253,7 @@ extern "C" fn idle_task(_arg: usize) -> ! {
     }
 }
 
-#[inline]
-fn sync_barrier() {
-    #[cfg(target_arch = "arm")]
-    // SAFETY: Memory/instruction barriers ensure a pended PendSV executes
-    // before returning when interrupts are enabled. `nomem` is omitted so the
-    // compiler cannot reorder memory accesses across the context-switch point.
-    unsafe {
-        core::arch::asm!("dsb", "isb", options(nostack));
-    }
-}
+use crate::arch::sync_barrier;
 
 fn create_task_internal<const N: usize>(
     stack: &'static mut TaskStack<N>,

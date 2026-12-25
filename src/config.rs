@@ -11,7 +11,13 @@ pub const DEFAULT_STACK_SIZE: usize = 1024;
 
 /// Measured QEMU `lm3s6965evb` SysTick clock frequency in Hz (12.5 MHz:
 /// `system_clock_scale = 80 ns` per tick).
+#[cfg(not(target_arch = "xtensa"))]
 pub const CPU_CLOCK_HZ: u32 = 12_500_000;
+
+/// ESP8266 clock right after the boot ROM: 52 MHz with the 26 MHz crystal used
+/// on NodeMCU boards. The PLL is left as the ROM set it.
+#[cfg(target_arch = "xtensa")]
+pub const CPU_CLOCK_HZ: u32 = 52_000_000;
 
 /// System tick frequency in Hz (1 kHz = 1 ms per tick).
 pub const TICK_RATE_HZ: u32 = 1000;

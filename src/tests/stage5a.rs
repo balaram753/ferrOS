@@ -322,6 +322,12 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
     // (= 200 ms at -icount shift=5, 32 ns/instr).
     let clk_t0 = sched::tick_count();
     let mut iters: u32 = 3_125_000;
+    #[cfg(target_arch = "xtensa")]
+    // SAFETY: Tight register-only countdown loop with known instruction count.
+    unsafe {
+        core::arch::asm!("1:", "addi {0}, {0}, -1", "bnez {0}, 1b", inout(reg) iters);
+    }
+    #[cfg(target_arch = "arm")]
     // SAFETY: Tight register-only countdown loop with known instruction count.
     unsafe {
         core::arch::asm!(

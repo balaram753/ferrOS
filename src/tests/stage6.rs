@@ -126,6 +126,10 @@ fn irq0_timer_handler() {
     }
 }
 
+/// Longest delay tried by the cancel sweeps. They stop by themselves once the
+/// callback has started; the LX106 needs more cycles to get there.
+const SWEEP_MAX: u32 = if cfg!(target_arch = "arm") { 200 } else { 6000 };
+
 static BETWEEN_HITS: AtomicU32 = AtomicU32::new(0);
 static WAS_BETWEEN: AtomicU32 = AtomicU32::new(0);
 static SWEEP_DELAY: AtomicU32 = AtomicU32::new(0);
@@ -276,7 +280,7 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
     let me = sched::current_task();
     sched::set_priority(me, 1); // higher than timer_task (prio 2)
     BETWEEN_HITS.store(0, Ordering::Release);
-    for d in 1..=200u32 {
+    for d in 1..=SWEEP_MAX {
         let _ = timer::stop(hc);
         CANCEL_RAN.store(0, Ordering::Release);
         WAS_BETWEEN.store(0, Ordering::Release);
@@ -307,7 +311,7 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
     // Reset after expiry (1-cycle sweep): must cancel old run and never fire early
     arch::init_timer0(timer0_reset_cancel_isr);
     BETWEEN_HITS.store(0, Ordering::Release);
-    for d in 1..=200u32 {
+    for d in 1..=SWEEP_MAX {
         let _ = timer::stop(hc);
         CANCEL_RAN.store(0, Ordering::Release);
         WAS_BETWEEN.store(0, Ordering::Release);
@@ -423,7 +427,7 @@ extern "C" fn supervisor_task(_arg: usize) -> ! {
     arch::init_timer0(timer0_sweep_start_isr);
     SWEEP_BEFORE_SLEEP.store(0, Ordering::Release);
     SWEEP_AFTER_SLEEP.store(0, Ordering::Release);
-    for d in 1..=250u32 {
+    for d in 1..=(SWEEP_MAX + 50) {
         SWEEP_FIRED.store(0, Ordering::Release);
         SWEEP_DELAY.store(d, Ordering::Release);
         timer::start(h_arm).unwrap();

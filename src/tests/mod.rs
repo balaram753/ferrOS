@@ -35,3 +35,12 @@ pub mod stage7;
 
 #[cfg(any(feature = "test-stage8", feature = "deadlock-panic"))]
 pub mod stage8;
+
+/// Short tick used to force frequent switches: 1,200 cycles at 12.5 MHz (96 us),
+/// or 192 us on other clocks.
+#[allow(dead_code)]
+#[cfg(target_arch = "arm")]
+pub const FAST_TICK: u32 = 1199;
+#[allow(dead_code)]
+#[cfg(not(target_arch = "arm"))]
+pub const FAST_TICK: u32 = ferros::config::CPU_CLOCK_HZ / 5_200 - 1;
