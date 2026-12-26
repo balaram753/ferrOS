@@ -14,7 +14,9 @@ A small, preemptive real-time operating system kernel, written from scratch in R
 
 CPU cycles on a NodeMCU, lower is better. [Full results](#benchmarks), including the tests FreeRTOS wins.
 
-Status: work in progress. It has not been through long-term testing, so do not use it in products yet.
+**Stress tested on hardware:** 1 hour 50 minutes on an ESP8266 with 243 million task switches and 9.3 million interrupts, and no errors detected. [Details](#stress-test)
+
+Status: work in progress. The longest test so far is under two hours, so do not use it in products yet.
 
 ## Why ferrOS
 
@@ -80,6 +82,22 @@ Instructions executed per operation. Lower is better.
 - Measured in QEMU 8.2.2 (lm3s6965evb), not on real hardware. These are instruction counts, not time or CPU cycles, and averages, not worst cases.
 - ferrOS is lower in 8 of 11 tests against FreeRTOS + checks, and in 1 of 11 against plain FreeRTOS. It also has an MPU stack guard here.
 - See [benchmarks/README.md](benchmarks/README.md) for how to reproduce them.
+
+## Stress test
+
+On 2026-12-26, ferrOS ran for 1 hour 50 minutes on a NodeMCU (ESP8266, 52 MHz) with every part of the kernel busy at once. Each part checked its own results.
+
+| Activity | Count | What was checked |
+|---|---|---|
+| Task switches | 243.8 million | CPU registers keep their values |
+| Interrupts at random moments | 9.3 million | None lost |
+| Queue messages | 96.1 million | None lost, repeated or damaged |
+| Mutex rounds, three priorities | 7.0 million | One task inside at a time, priority restored afterwards |
+| Software timer runs | 942,856 | None missed |
+
+No errors were detected. Stack use did not grow, no ticks were lost, and the run crossed the point where the 32-bit tick counter wraps around.
+
+This was one run on one board. Longer runs are planned.
 
 ## Run it on an ESP8266
 
@@ -198,7 +216,7 @@ fn panic(info: &PanicInfo) -> ! {
 
 ## Known Limitations
 
-- **Limited hardware testing**: The ESP8266 port has only had short runs on one NodeMCU. The Cortex-M3 port has been tested only in QEMU (`lm3s6965evb`), never on real Cortex-M silicon, which needs its own clock setup in `Reset_Handler` and a replacement for semihosting exit.
+- **Limited hardware testing**: The ESP8266 port has run on one NodeMCU, for up to 1 hour 50 minutes. On two occasions the program did not appear to start after a reset; a second reset worked in the one case where it was tried. The cause is not known yet. The Cortex-M3 port has been tested only in QEMU (`lm3s6965evb`), never on real Cortex-M silicon, which needs its own clock setup in `Reset_Handler` and a replacement for semihosting exit.
 - **No Wi-Fi or networking**: The ESP8266 radio needs Espressif's closed driver, which ferrOS does not support.
 - **No MPU on the ESP8266**: There, a stack overflow is found at the next task switch rather than immediately.
 - **Failing test**: Stage 8 on Cortex-M3 fails its false deadlock report check with Rust 1.100.1.
